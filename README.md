@@ -83,7 +83,15 @@ scripts/run_data_tests.sh -b 10.0.0.1
 See [CHANGELOG.md](CHANGELOG.md).
 
 ## Known Issues and Limitations
-None recorded yet.
+
+**Issue 001: occasional skipped frames.**
+The camera pipeline on the Hailo-15 skips a single frame about once or twice an hour at 60 fps. The gap shows as a missing ISP timestamp interval; the network and the sender do not lose frames.
+
+**Issue 002: the camera starts at 58 fps after boot.**
+The IMX678 driver in BSP v1.13.0 sets a frame length for the default exposure that gives about 58 fps on the first stream after boot. The sender measures the frame rate and, within about 10 seconds, shortens the exposure once to bring the camera to 60 fps. It logs this as `sensor frame rate guard` in syslog.
+
+**Issue 003: the receiver must reconnect after a link outage.**
+If a send stays blocked for 5 seconds after a link outage, the sender exits and the init script restarts it. The restarted sender is a new HSB device session, so the Jetson application must enumerate and configure it again.
 
 ## Licensing
 This project is licensed under the MIT License. See [LICENSE.md](LICENSE.md). Third-party components are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
