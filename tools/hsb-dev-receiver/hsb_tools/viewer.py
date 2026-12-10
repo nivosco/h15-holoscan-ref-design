@@ -109,7 +109,7 @@ class FrameSink:
             self.save_failed and not ok and self._failed_saved < MAX_FAILED_SAVES
         )
         save = self.save_dir is not None and (
-            self._frames % self.save_every == 1 or save_failed
+            (self._frames - 1) % self.save_every == 0 or save_failed
         )
         if save and save_failed:
             self._failed_saved += 1
