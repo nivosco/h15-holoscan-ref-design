@@ -34,7 +34,7 @@ The design is tied to the exact hardware and software versions listed below.
 | Item | Validated |
 |---|---|
 | Vision processor board | Hailo-15L SBC (`hailo15l-sbc`), Hailo-15H SBC rev3.1 (`hailo15-sbc-rev3-1`) |
-| Image sensor + lens | IMX678 + Theia SL410M, IMX675 + Theia SL410M, IMX662 |
+| Image sensor + lens | IMX678 + Theia SL410M |
 | Host | NVIDIA Jetson AGX Thor Developer Kit |
 | Network | 1GbE link (Ethernet cable) |
 
