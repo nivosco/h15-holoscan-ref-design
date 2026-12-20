@@ -80,7 +80,7 @@ python3 hsb_pcap_check.py capture.pcap --transport coe --save-dir frames
 python3 -m pytest                                          # unit tests, no hardware needed
 ```
 
-## Known emulator behaviours (HSB 2.7.0)
+## Known emulator behaviours (HSB 3.0.0)
 
 These match NVIDIA's emulator and receivers and are accepted by the checker:
 
@@ -92,3 +92,5 @@ These match NVIDIA's emulator and receivers and are accepted by the checker:
   counts frames dropped before the host configured the stream, so only a change in their offset is
   an error.
 - A caller-provided `FrameMetadata` is sent as raw bytes and must already be big-endian.
+- The `FrameMetadata` CRC is CRC-32/JAMCRC, the bit-inverted IEEE CRC-32, as the HSB FPGA sends
+  it. The sender stores it that way, and the checker verifies `zlib.crc32(frame) == crc ^ 0xFFFFFFFF`.
