@@ -1,7 +1,7 @@
 SUMMARY = "NVIDIA Holoscan Sensor Bridge emulator (CUDA-free build for Hailo-15)"
 HOMEPAGE = "https://github.com/nvidia-holoscan/holoscan-sensor-bridge"
 LICENSE = "Apache-2.0"
-LIC_FILES_CHKSUM = "file://${WORKDIR}/git/LICENSE;md5=86d3f3a95c324c9479bd8986968f4327"
+LIC_FILES_CHKSUM = "file://${WORKDIR}/git/LICENSE;md5=44b1a6d36426b67ca4b9e75c9d3b288b"
 
 SRC_URI = "git://github.com/nvidia-holoscan/holoscan-sensor-bridge.git;protocol=https;nobranch=1 \
            file://0001-emulation-make-CUDA-optional-for-the-linux-target.patch;patchdir=${WORKDIR}/git \
@@ -10,8 +10,8 @@ SRC_URI = "git://github.com/nvidia-holoscan/holoscan-sensor-bridge.git;protocol=
            file://0004-emulation-use-ARMv8-CRC32-instructions-for-the-RoCEv.patch;patchdir=${WORKDIR}/git \
            file://0005-emulation-let-callers-set-flags-crc-and-the-frame-ti.patch;patchdir=${WORKDIR}/git \
           "
-# tag 2.7.0
-SRCREV = "1df133d4c78a6921249be4b147d65554aa8efa68"
+# tag 3.0.0
+SRCREV = "305f21d362433a437ebf8b4c5423d001e4c99921"
 
 S = "${WORKDIR}/git/src/hololink/emulation"
 

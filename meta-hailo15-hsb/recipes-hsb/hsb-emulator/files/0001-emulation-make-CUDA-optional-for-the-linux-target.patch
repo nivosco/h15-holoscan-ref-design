@@ -1,7 +1,7 @@
-From 55eb2b650aac1566e612ed0ac0ce7d77a66baad4 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: nivosco <nivosco@gmail.com>
 Date: Wed, 28 Oct 2026 14:37:57 +0200
-Subject: [PATCH 1/2] emulation: make CUDA optional for the linux target
+Subject: [PATCH 1/5] emulation: make CUDA optional for the linux target
 
 Add HSB_EMULATOR_ENABLE_CUDA (default ON, unchanged behaviour). When OFF,
 the linux target skips enable_language(CUDA)/CUDAToolkit, links cudart only
@@ -20,10 +20,10 @@ CUDA toolkit (e.g. Hailo-15).
  5 files changed, 26 insertions(+), 9 deletions(-)
 
 diff --git a/src/hololink/emulation/CMakeLists.txt b/src/hololink/emulation/CMakeLists.txt
-index f794bff..79160df 100644
+index c24c978..90cb42f 100644
 --- a/src/hololink/emulation/CMakeLists.txt
 +++ b/src/hololink/emulation/CMakeLists.txt
-@@ -19,6 +19,7 @@ cmake_minimum_required(VERSION 3.17)
+@@ -24,6 +24,7 @@ cmake_minimum_required(VERSION 3.18...3.24)
  option(HSB_EMULATOR_BUILD_PYTHON "When building standalone HSB Emulator, including building the python environment." ON)
  set(HSB_EMULATOR_PYTHON_VENV "env" CACHE STRING "relative path (from build directory) to the standalone HSB Emulator's Python virtual environment")
  set(HSB_EMULATOR_TARGET "linux" CACHE STRING "the target platform for the standalone HSB Emulator")
@@ -32,7 +32,7 @@ index f794bff..79160df 100644
  set(HSB_EMULATOR_EMBEDDED_TARGETS STM32F767ZI TEMPLATE)
  set(HSB_EMULATOR_TARGETS linux)
 diff --git a/src/hololink/emulation/cmake/targets/linux.cmake b/src/hololink/emulation/cmake/targets/linux.cmake
-index e6a03ce..26e7125 100644
+index d267bca..4f708e8 100644
 --- a/src/hololink/emulation/cmake/targets/linux.cmake
 +++ b/src/hololink/emulation/cmake/targets/linux.cmake
 @@ -28,19 +28,27 @@ set(SEPARATE_FRAMEMETADATA_PACKET 0 CACHE STRING
@@ -71,7 +71,7 @@ index e6a03ce..26e7125 100644
  
  ##### Standalone python environment handling
 diff --git a/src/hololink/emulation/examples/CMakeLists.txt b/src/hololink/emulation/examples/CMakeLists.txt
-index 041ec59..69660ca 100644
+index 723c98f..afefb65 100644
 --- a/src/hololink/emulation/examples/CMakeLists.txt
 +++ b/src/hololink/emulation/examples/CMakeLists.txt
 @@ -92,7 +92,7 @@ if (${HSB_EMULATOR_TARGET} STREQUAL "STM32F767ZI")
@@ -98,7 +98,7 @@ index 8753c76..ed1b75b 100644
  
  set_property(TARGET emulation_host PROPERTY POSITION_INDEPENDENT_CODE ON)
 diff --git a/src/hololink/emulation/src/linux/data_plane.cpp b/src/hololink/emulation/src/linux/data_plane.cpp
-index d852d77..e55087b 100644
+index ced84d8..47bb7e0 100644
 --- a/src/hololink/emulation/src/linux/data_plane.cpp
 +++ b/src/hololink/emulation/src/linux/data_plane.cpp
 @@ -29,7 +29,9 @@
@@ -130,6 +130,3 @@ index d852d77..e55087b 100644
      }
      default:
          auto err_str = std::string("Unsupported device memory type: ") + std::to_string(tensor.device.device_type);
--- 
-2.25.1
-

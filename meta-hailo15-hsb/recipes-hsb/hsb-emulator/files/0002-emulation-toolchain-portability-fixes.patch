@@ -1,7 +1,7 @@
-From b6bebe63cc814be6ad3987d53e9d34f71d096747 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: nivosco <nivosco@gmail.com>
 Date: Wed, 28 Oct 2026 14:37:57 +0200
-Subject: [PATCH 2/2] emulation: toolchain portability fixes
+Subject: [PATCH 2/5] emulation: toolchain portability fixes
 
 - rocev2_transmitter: brace-initialize sockaddr_in::sin_addr (struct in_addr)
   instead of assigning a uint32_t, which older GCC rejects.
@@ -13,7 +13,7 @@ Subject: [PATCH 2/2] emulation: toolchain portability fixes
  3 files changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/src/hololink/emulation/cmake/targets/linux.cmake b/src/hololink/emulation/cmake/targets/linux.cmake
-index 26e7125..a9b6304 100644
+index 4f708e8..27c90a2 100644
 --- a/src/hololink/emulation/cmake/targets/linux.cmake
 +++ b/src/hololink/emulation/cmake/targets/linux.cmake
 @@ -49,6 +49,7 @@ endif()
@@ -25,10 +25,10 @@ index 26e7125..a9b6304 100644
  
  ##### Standalone python environment handling
 diff --git a/src/hololink/emulation/src/common/rocev2_transmitter.cpp b/src/hololink/emulation/src/common/rocev2_transmitter.cpp
-index 15ee680..84da246 100644
+index 7be3245..6a177bc 100644
 --- a/src/hololink/emulation/src/common/rocev2_transmitter.cpp
 +++ b/src/hololink/emulation/src/common/rocev2_transmitter.cpp
-@@ -94,7 +94,7 @@ void update_packet_headers(RoCEv2Ctxt* rocev2_ctxt)
+@@ -97,7 +97,7 @@ void update_packet_headers(RoCEv2Ctxt* rocev2_ctxt)
      rocev2_ctxt->dest_addr = {
          .sin_family = AF_INET,
          .sin_port = udp_header->dest,
@@ -49,6 +49,3 @@ index ed1b75b..4a5813e 100644
          # DataPlane::send(DLTensor) cudaMemcpy's GPU-resident inputs into a host bounce
          # buffer (LinuxDataPlaneCtxt::double_buffer) before forwarding to the transmitter.
          # Absent when built with HSB_EMULATOR_ENABLE_CUDA=OFF; host-memory inputs only.
--- 
-2.25.1
-
