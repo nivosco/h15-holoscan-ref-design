@@ -109,6 +109,16 @@ def test_detect_sensor_needs_a_bound_device(tmp_path: Path) -> None:
     assert make_config.detect_sensor(tmp_path) == "imx678"
 
 
+def test_check_sensor_accepts_the_imx678() -> None:
+    make_config.check_sensor("imx678")
+
+
+@pytest.mark.parametrize("sensor", ["imx675", "imx662", "imx715"])
+def test_check_sensor_rejects_other_sensors(sensor: str) -> None:
+    with pytest.raises(RuntimeError, match="IMX678"):
+        make_config.check_sensor(sensor)
+
+
 def test_build_config_sets_streams_rate_and_paths(
     tmp_path: Path, stock_profile: Path
 ) -> None:

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
-"""Python model of the HSB Emulator 2.7 transmitters, for tests.
+"""Python model of the HSB Emulator 3.0 transmitters, for tests.
 
 Mirrors rocev2_transmitter.cpp / coe_transmitter.cpp segmentation: data packets of up to
 payload_size bytes, then the 128-byte FrameMetadata either embedded after zero padding in

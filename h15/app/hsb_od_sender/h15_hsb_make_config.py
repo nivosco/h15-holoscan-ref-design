@@ -3,8 +3,8 @@
 # Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
 """Builds the h15-hsb-sender media library configuration for this board.
 
-Starts from Hailo's stock daylight profile for the detected SoC and sensor, and
-changes only what the sender needs:
+Starts from Hailo's stock daylight profile for the detected SoC and the IMX678
+sensor, and changes only what the sender needs:
 
 * the sensor runs at the HSB frame rate, and auto exposure keeps it there;
 * frontend stream ``sink0`` is the raw NV12 stream sent over HSB;
@@ -29,6 +29,8 @@ SOC_MACHINE_FILE = Path("/sys/devices/soc0/machine")
 I2C_DRIVERS = Path("/sys/bus/i2c/drivers")
 DEFAULT_OUTPUT_DIR = Path("/run/h15-hsb")
 DEFAULT_BASE_PROFILE = "face_landmarks_daylight"
+# The design needs 60 fps, and it is validated only with the IMX678 running its 4K 60 fps mode.
+SUPPORTED_SENSOR = "imx678"
 HSB_STREAM_ID = "sink0"
 AI_STREAM_ID = "sink1"
 AI_WIDTH, AI_HEIGHT = 1920, 1080
@@ -106,6 +108,22 @@ def detect_sensor(drivers_dir: Path = I2C_DRIVERS) -> str:
         if any("-" in entry.name for entry in driver.iterdir()):
             return driver.name
     raise RuntimeError(f"no image sensor bound under {drivers_dir}")
+
+
+def check_sensor(sensor: str) -> None:
+    """Rejects image sensors this design does not support.
+
+    Args:
+        sensor: Sensor driver name, for example ``imx678``.
+
+    Raises:
+        RuntimeError: The sensor is not the IMX678.
+    """
+    if sensor != SUPPORTED_SENSOR:
+        raise RuntimeError(
+            f"image sensor {sensor} is not supported; this design needs an "
+            f"{SUPPORTED_SENSOR.upper()} for 60 fps"
+        )
 
 
 def find_profile_dir(root: Path, soc: str, sensor: str, base_profile: str) -> Path:
@@ -237,7 +255,6 @@ def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--soc", help="hailo15h or hailo15l (default: detect)")
-    parser.add_argument("--sensor", help="for example imx678 (default: detect)")
     parser.add_argument("--base-profile", default=DEFAULT_BASE_PROFILE)
     parser.add_argument(
         "--hsb-stream",
@@ -257,7 +274,8 @@ def main() -> int:
     args = parse_arguments()
     try:
         soc = args.soc or detect_soc()
-        sensor = args.sensor or detect_sensor()
+        sensor = detect_sensor()
+        check_sensor(sensor)
         profile_dir = find_profile_dir(IMAGING_ROOT, soc, sensor, args.base_profile)
     except (OSError, RuntimeError) as error:
         print(f"h15-hsb-make-config: {error}", file=sys.stderr)

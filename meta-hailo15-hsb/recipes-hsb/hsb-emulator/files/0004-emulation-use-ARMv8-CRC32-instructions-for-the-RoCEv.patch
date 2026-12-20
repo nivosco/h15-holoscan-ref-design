@@ -1,7 +1,7 @@
-From 04c04ad24c62fe1f6380545239d61c1a7968228f Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: nivosco <nivosco@gmail.com>
 Date: Thu, 29 Oct 2026 10:45:02 +0200
-Subject: [PATCH 4/4] emulation: use ARMv8 CRC32 instructions for the RoCEv2
+Subject: [PATCH 4/5] emulation: use ARMv8 CRC32 instructions for the RoCEv2
  iCRC
 
 On aarch64 Linux, compute the zlib-compatible iCRC with the ARMv8 CRC32
@@ -13,10 +13,10 @@ Profiling the emulator at 720p60 on a Cortex-A53 showed zlib crc32_z at
  1 file changed, 39 insertions(+), 3 deletions(-)
 
 diff --git a/src/hololink/emulation/src/common/rocev2_transmitter.cpp b/src/hololink/emulation/src/common/rocev2_transmitter.cpp
-index 84da246..cd20492 100644
+index 6a177bc..0281f2c 100644
 --- a/src/hololink/emulation/src/common/rocev2_transmitter.cpp
 +++ b/src/hololink/emulation/src/common/rocev2_transmitter.cpp
-@@ -143,16 +143,52 @@ static inline uint32_t calculate_crc(const ETH_BufferTypeDef* tx_buffer)
+@@ -146,16 +146,52 @@ static inline uint32_t calculate_crc(const ETH_BufferTypeDef* tx_buffer)
  }
  #else
  #include <zlib.h>
@@ -72,6 +72,3 @@ index 84da246..cd20492 100644
      }
      return crc;
  }
--- 
-2.25.1
-

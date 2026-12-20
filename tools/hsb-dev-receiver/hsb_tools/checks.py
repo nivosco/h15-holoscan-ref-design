@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from .patterns import check_frame
-from .protocol import FrameMetadata
+from .protocol import JAMCRC_XOR, FrameMetadata
 
 MAX_RECORDED_ISSUES = 50
 NANOSECONDS_PER_MILLISECOND = 1e6
@@ -216,7 +216,7 @@ class StreamChecker:
         return ok
 
     def _check_crc(self, number: int, frame: ReceivedFrame) -> bool:
-        expected = frame.metadata.crc
+        expected = frame.metadata.crc ^ JAMCRC_XOR
         actual = zlib.crc32(frame.data[: frame.metadata.bytes_written])
         if actual == expected:
             return True

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
-"""IEEE 1722B Camera-over-Ethernet (COE) frames as emitted by the HSB Emulator 2.7."""
+"""IEEE 1722B Camera-over-Ethernet (COE) frames as emitted by the HSB Emulator 3.0."""
 
 from __future__ import annotations
 

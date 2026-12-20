@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 
 from hsb_tools.checks import StreamChecker
 from hsb_tools.patterns import PatternType, build_frame
-from hsb_tools.protocol import FrameMetadata
+from hsb_tools.protocol import JAMCRC_XOR, FrameMetadata
 
 WIDTH, HEIGHT = 64, 32
 PERIOD_NS = 16_666_667
@@ -125,7 +125,7 @@ def test_loss_tolerant_pass_still_fails_on_corrupted_complete_frame() -> None:
 def crc_frame(number: int, crc: int | None = None) -> FakeFrame:
     fake = frame(number)
     fake.metadata = replace(
-        fake.metadata, crc=zlib.crc32(fake.data) if crc is None else crc
+        fake.metadata, crc=zlib.crc32(fake.data) ^ JAMCRC_XOR if crc is None else crc
     )
     return fake
 
