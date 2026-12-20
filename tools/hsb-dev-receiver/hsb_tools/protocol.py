@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
-"""HSB wire formats as emitted by the HSB Emulator 2.7 (RoCEv2 data plane)."""
+"""HSB wire formats as emitted by the HSB Emulator 3.0 (RoCEv2 data plane)."""
 
 from __future__ import annotations
 
@@ -59,6 +59,8 @@ PSN_MASK = 0xFFFFFF
 IMMEDIATE_PAGE_MASK = 0xFFF
 
 METADATA_LENGTH = 128
+# The FrameMetadata crc is CRC-32/JAMCRC (inverted IEEE CRC-32), as from the HSB FPGA.
+JAMCRC_XOR = 0xFFFFFFFF
 METADATA = struct.Struct(">IIIIIIIIIIII")
 
 

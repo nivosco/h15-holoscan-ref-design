@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
 //
-// Per-frame integrity data carried in the HSB FrameMetadata: a CRC-32 (IEEE, as zlib) of the
-// frame payload in transmit order, and the frame timestamp. Receivers recompute the CRC to
-// verify live frames whose content is not known in advance.
+// Per-frame integrity data carried in the HSB FrameMetadata: a CRC of the frame payload in
+// transmit order, and the frame timestamp. Receivers recompute the CRC to verify live frames
+// whose content is not known in advance. Like the HSB FPGA, the metadata carries CRC-32/JAMCRC,
+// the bit-inverted IEEE CRC-32, so HSB host tools verify it as zlib.crc32(frame) ^ 0xFFFFFFFF.
 #pragma once
 
 #include "hololink/emulation/base_transmitter.hpp"
@@ -22,6 +23,7 @@ namespace h15_hsb
 
 static constexpr uint64_t NANOSECONDS_PER_SECOND = 1000000000ULL;
 static constexpr unsigned UPPER_WORD_SHIFT = 32;
+static constexpr uint32_t JAMCRC_XOR = 0xFFFFFFFFU;
 
 __attribute__((target("+crc"))) inline uint32_t crc32_armv8(uint32_t crc, const uint8_t *data, size_t length)
 {
@@ -64,13 +66,16 @@ inline uint32_t frame_crc32(uint32_t crc, const uint8_t *data, size_t length)
 /**
  * @brief Builds the caller-owned part of the HSB FrameMetadata, in host byte order.
  *
+ * @param crc IEEE CRC-32 of the frame (frame_crc32); stored as CRC-32/JAMCRC like the HSB FPGA.
+ * @param timestamp_ns Frame timestamp.
+ *
  * The emulator fills psn, frame_number, bytes_written and the metadata timestamp.
  */
 inline hololink::emulation::FrameMetadata make_frame_metadata(uint32_t crc, uint64_t timestamp_ns)
 {
     hololink::emulation::FrameMetadata metadata{};
     const uint64_t seconds = timestamp_ns / NANOSECONDS_PER_SECOND;
-    metadata.crc = crc;
+    metadata.crc = crc ^ JAMCRC_XOR;
     metadata.timestamp_s_high = static_cast<uint32_t>(seconds >> UPPER_WORD_SHIFT);
     metadata.timestamp_s_low = static_cast<uint32_t>(seconds);
     metadata.timestamp_ns = static_cast<uint32_t>(timestamp_ns % NANOSECONDS_PER_SECOND);

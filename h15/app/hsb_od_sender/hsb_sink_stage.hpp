@@ -50,7 +50,7 @@ struct HsbSinkStats
 /**
  * @brief Sends every received NV12 buffer as one HSB frame.
  *
- * Each frame carries a CRC-32 of its payload and the buffer's ISP timestamp in the HSB frame
+ * Each frame carries a CRC-32/JAMCRC of its payload and the buffer's ISP timestamp in the HSB frame
  * metadata. The ISP timestamp is the same value the detection metadata carries as
  * isp_timestamp_ns, so receivers join video and detections on it. The input queue is leaky:
  * when sending falls behind, the oldest buffer is dropped rather than stalling the camera.
