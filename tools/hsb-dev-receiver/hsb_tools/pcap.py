@@ -20,61 +20,53 @@ PCAPNG_SECTION_HEADER = 0x0A0D0D0A
 PCAPNG_INTERFACE_DESCRIPTION = 0x00000001
 PCAPNG_ENHANCED_PACKET = 0x00000006
 PCAPNG_BYTE_ORDER_MAGIC = 0x1A2B3C4D
+PCAP_MAGICS = (PCAP_MAGIC_MICROSECONDS, PCAP_MAGIC_NANOSECONDS)
+PCAP_HEADER_LENGTH = 24
+PCAP_LINKTYPE_OFFSET = 20
+PCAPNG_MIN_BLOCK_LENGTH = 12
+PCAPNG_PACKET_DATA_OFFSET = 28
 
 ETHERTYPE_IPV4 = 0x0800
 ETHERTYPE_VLAN = 0x8100
+ETHERTYPE_OFFSET = 12
+VLAN_TAG_LENGTH = 4
 IP_PROTOCOL_UDP = 17
 IPV4_MIN_HEADER = 20
+IPV4_IHL_MASK = 0x0F
+IPV4_IHL_UNIT = 4
+IPV4_LENGTH_OFFSET = 2
+IPV4_PROTOCOL_OFFSET = 9
 UDP_HEADER_LENGTH = 8
 ICRC_SEED = b"\xff" * 8
-
-
-@dataclass(frozen=True)
-class CapturedFrame:
-    """One captured Ethernet frame."""
-
-    timestamp_ns: int
-    data: bytes
 
 
 @dataclass(frozen=True)
 class RoceDatagram:
     """A RoCEv2 UDP datagram extracted from a capture."""
 
-    timestamp_ns: int
     ip_header: bytes
     udp_header: bytes
     udp_payload: bytes
 
 
-def _read_pcap(stream: bytes) -> Iterator[CapturedFrame]:
-    (magic,) = struct.unpack_from("<I", stream)
-    endian = "<"
-    if magic not in (PCAP_MAGIC_MICROSECONDS, PCAP_MAGIC_NANOSECONDS):
-        endian = ">"
-        (magic,) = struct.unpack_from(">I", stream)
-    nanosecond_resolution = magic == PCAP_MAGIC_NANOSECONDS
-    linktype = struct.unpack_from(f"{endian}I", stream, 20)[0]
+def _read_pcap(stream: bytes, endian: str) -> Iterator[bytes]:
+    (linktype,) = struct.unpack_from(f"{endian}I", stream, PCAP_LINKTYPE_OFFSET)
     if linktype != LINKTYPE_ETHERNET:
         raise ValueError(f"unsupported pcap link type {linktype}")
-    offset = 24
+    offset = PCAP_HEADER_LENGTH
     record = struct.Struct(f"{endian}IIII")
     while offset + record.size <= len(stream):
-        seconds, fraction, captured, _ = record.unpack_from(stream, offset)
+        _, _, captured, _ = record.unpack_from(stream, offset)
         offset += record.size
-        scale = 1 if nanosecond_resolution else 1000
-        yield CapturedFrame(
-            seconds * 1_000_000_000 + fraction * scale,
-            stream[offset : offset + captured],
-        )
+        yield stream[offset : offset + captured]
         offset += captured
 
 
-def _read_pcapng(stream: bytes) -> Iterator[CapturedFrame]:
+def _read_pcapng(stream: bytes) -> Iterator[bytes]:
     offset = 0
     endian = "<"
     linktypes: list[int] = []
-    while offset + 12 <= len(stream):
+    while offset + PCAPNG_MIN_BLOCK_LENGTH <= len(stream):
         block_type, block_length = struct.unpack_from(f"{endian}II", stream, offset)
         if block_type == PCAPNG_SECTION_HEADER:
             (byte_order,) = struct.unpack_from("<I", stream, offset + 8)
@@ -85,73 +77,73 @@ def _read_pcapng(stream: bytes) -> Iterator[CapturedFrame]:
             (linktype,) = struct.unpack_from(f"{endian}H", stream, offset + 8)
             linktypes.append(linktype)
         elif block_type == PCAPNG_ENHANCED_PACKET:
-            interface, high, low, captured, _ = struct.unpack_from(
+            interface, _, _, captured, _ = struct.unpack_from(
                 f"{endian}IIIII", stream, offset + 8
             )
             if interface < len(linktypes) and linktypes[interface] == LINKTYPE_ETHERNET:
-                # Default if_tsresol is microseconds.
-                timestamp_ns = ((high << 32) | low) * 1000
-                start = offset + 28
-                yield CapturedFrame(timestamp_ns, stream[start : start + captured])
-        if block_length < 12:
+                start = offset + PCAPNG_PACKET_DATA_OFFSET
+                yield stream[start : start + captured]
+        if block_length < PCAPNG_MIN_BLOCK_LENGTH:
             raise ValueError("corrupt pcapng block")
         offset += block_length
 
 
-def read_capture(path: Path) -> Iterator[CapturedFrame]:
+def read_capture(path: Path) -> Iterator[bytes]:
     """Yields Ethernet frames from a pcap or pcapng file.
 
     Args:
         path: Capture file.
 
     Yields:
-        Captured frames in file order.
+        Captured Ethernet frames in file order.
 
     Raises:
         ValueError: Unsupported file format or link type.
     """
     stream = path.read_bytes()
-    if len(stream) < 24:
+    if len(stream) < PCAP_HEADER_LENGTH:
         raise ValueError(f"{path} is too short to be a capture")
     (magic,) = struct.unpack_from("<I", stream)
     if magic == PCAPNG_SECTION_HEADER:
         yield from _read_pcapng(stream)
-    else:
-        yield from _read_pcap(stream)
+        return
+    for endian in ("<", ">"):
+        (magic,) = struct.unpack_from(f"{endian}I", stream)
+        if magic in PCAP_MAGICS:
+            yield from _read_pcap(stream, endian)
+            return
+    raise ValueError(f"{path} is not a pcap or pcapng file (magic 0x{magic:08x})")
 
 
 def _strip_vlan(frame: bytes) -> tuple[int, int]:
-    ethertype_offset = 12
+    ethertype_offset = ETHERTYPE_OFFSET
     (ethertype,) = struct.unpack_from(">H", frame, ethertype_offset)
     while ethertype == ETHERTYPE_VLAN:
-        ethertype_offset += 4
+        ethertype_offset += VLAN_TAG_LENGTH
         (ethertype,) = struct.unpack_from(">H", frame, ethertype_offset)
     return ethertype, ethertype_offset + 2
 
 
-def roce_datagram(
-    frame: CapturedFrame, udp_port: int | None = None
-) -> RoceDatagram | None:
+def roce_datagram(data: bytes, udp_port: int | None = None) -> RoceDatagram | None:
     """Extracts an HSB RoCEv2 datagram from an Ethernet frame.
 
     Args:
-        frame: Captured Ethernet frame.
+        data: Captured Ethernet frame.
         udp_port: Destination UDP port to accept, or None to accept any datagram whose
             source port is the HSB data source port.
 
     Returns:
         The datagram, or None if the frame is not HSB RoCEv2 traffic.
     """
-    data = frame.data
     if len(data) < ETHERNET_HEADER_LENGTH + IPV4_MIN_HEADER + UDP_HEADER_LENGTH:
         return None
     ethertype, ip_offset = _strip_vlan(data)
     if ethertype != ETHERTYPE_IPV4:
         return None
-    header_length = (data[ip_offset] & 0x0F) * 4
-    if data[ip_offset + 9] != IP_PROTOCOL_UDP:
+    header_length = (data[ip_offset] & IPV4_IHL_MASK) * IPV4_IHL_UNIT
+    if data[ip_offset + IPV4_PROTOCOL_OFFSET] != IP_PROTOCOL_UDP:
         return None
-    (total_length,) = struct.unpack_from(">H", data, ip_offset + 2)
+    (total_length,) = struct.unpack_from(">H", data, ip_offset + IPV4_LENGTH_OFFSET)
     udp_offset = ip_offset + header_length
     source_port, destination_port = struct.unpack_from(">HH", data, udp_offset)
     if source_port != HSB_SOURCE_UDP_PORT:
@@ -162,14 +154,13 @@ def roce_datagram(
     if end > len(data):
         return None
     return RoceDatagram(
-        timestamp_ns=frame.timestamp_ns,
         ip_header=data[ip_offset:udp_offset],
         udp_header=data[udp_offset : udp_offset + UDP_HEADER_LENGTH],
         udp_payload=data[udp_offset + UDP_HEADER_LENGTH : end],
     )
 
 
-def coe_ethernet_frame(frame: CapturedFrame) -> bytes | None:
+def coe_ethernet_frame(frame: bytes) -> bytes | None:
     """Returns the frame if it is COE (ethertype 0x22F0) traffic.
 
     Args:
@@ -178,10 +169,10 @@ def coe_ethernet_frame(frame: CapturedFrame) -> bytes | None:
     Returns:
         The Ethernet frame bytes, or None.
     """
-    if len(frame.data) < ETHERNET_HEADER_LENGTH:
+    if len(frame) < ETHERNET_HEADER_LENGTH:
         return None
-    (ethertype,) = struct.unpack_from(">H", frame.data, 12)
-    return frame.data if ethertype == ETHERTYPE_COE else None
+    (ethertype,) = struct.unpack_from(">H", frame, ETHERTYPE_OFFSET)
+    return frame if ethertype == ETHERTYPE_COE else None
 
 
 def compute_icrc(

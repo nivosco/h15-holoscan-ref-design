@@ -11,6 +11,7 @@ additions do not break decoding.
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 WIRE_VARINT = 0
@@ -22,6 +23,10 @@ FIXED32_SIZE = 4
 VARINT_PAYLOAD_BITS = 7
 VARINT_CONTINUATION = 0x80
 VARINT_MAX_BITS = 64
+WIRE_TYPE_BITS = 3
+WIRE_TYPE_MASK = 0x7
+# Detections nest (person -> face); deeper nesting is treated as malformed input.
+MAX_DETECTION_DEPTH = 8
 
 # Field numbers from analytics_metadata.proto.
 FRAME_ISP_TIMESTAMP = 1
@@ -102,16 +107,30 @@ def _read_varint(data: bytes, offset: int) -> tuple[int, int]:
     raise MetadataDecodeError("varint longer than 64 bits")
 
 
-def _fields(data: bytes):
+FieldValue = int | bytes
+
+
+def _fields(data: bytes) -> Iterator[tuple[int, int, FieldValue]]:
     """Yields (field number, wire type, value) for each field in a message.
 
     Varints yield ints, length-delimited fields yield bytes and fixed-size fields
     yield their raw little-endian bytes.
+
+    Args:
+        data: Serialized protobuf message.
+
+    Yields:
+        One tuple per field, in wire order.
+
+    Raises:
+        MetadataDecodeError: The message is truncated or uses an unsupported wire
+            type.
     """
     offset = 0
     while offset < len(data):
         key, offset = _read_varint(data, offset)
-        number, wire_type = key >> 3, key & 0x7
+        number, wire_type = key >> WIRE_TYPE_BITS, key & WIRE_TYPE_MASK
+        value: FieldValue
         if wire_type == WIRE_VARINT:
             value, offset = _read_varint(data, offset)
         elif wire_type == WIRE_LENGTH_DELIMITED:
@@ -129,14 +148,20 @@ def _fields(data: bytes):
         yield number, wire_type, value
 
 
-def _float(wire_type: int, value: bytes) -> float:
-    if wire_type != WIRE_FIXED32:
+def _message(wire_type: int, value: FieldValue) -> bytes:
+    if wire_type != WIRE_LENGTH_DELIMITED or not isinstance(value, bytes):
+        raise MetadataDecodeError("expected a sub-message field")
+    return value
+
+
+def _float(wire_type: int, value: FieldValue) -> float:
+    if wire_type != WIRE_FIXED32 or not isinstance(value, bytes):
         raise MetadataDecodeError("expected a float field")
     return struct.unpack("<f", value)[0]
 
 
-def _text(wire_type: int, value: bytes) -> str:
-    if wire_type != WIRE_LENGTH_DELIMITED:
+def _text(wire_type: int, value: FieldValue) -> str:
+    if wire_type != WIRE_LENGTH_DELIMITED or not isinstance(value, bytes):
         raise MetadataDecodeError("expected a string field")
     return value.decode("utf-8", errors="replace")
 
@@ -166,7 +191,11 @@ def _classification(data: bytes) -> Classification:
     return Classification(**values)
 
 
-def _detection(data: bytes) -> Detection:
+def _detection(data: bytes, depth: int = 0) -> Detection:
+    if depth > MAX_DETECTION_DEPTH:
+        raise MetadataDecodeError(
+            f"detections nested deeper than {MAX_DETECTION_DEPTH}"
+        )
     values: dict[str, object] = {}
     children: list[Detection] = []
     classifications: list[Classification] = []
@@ -176,13 +205,13 @@ def _detection(data: bytes) -> Detection:
         elif number == DETECTION_CONFIDENCE:
             values["confidence"] = _float(wire_type, value)
         elif number == DETECTION_BBOX:
-            values["bbox"] = _bbox(value)
+            values["bbox"] = _bbox(_message(wire_type, value))
         elif number == DETECTION_TRACKING_ID and wire_type == WIRE_VARINT:
             values["tracking_id"] = value
         elif number == DETECTION_DETECTIONS:
-            children.append(_detection(value))
+            children.append(_detection(_message(wire_type, value), depth + 1))
         elif number == DETECTION_CLASSIFICATIONS:
-            classifications.append(_classification(value))
+            classifications.append(_classification(_message(wire_type, value)))
     return Detection(
         **values, detections=tuple(children), classifications=tuple(classifications)
     )
@@ -211,9 +240,9 @@ def decode_frame(message: bytes) -> DetectionFrame:
         elif wire_type == WIRE_VARINT and number == FRAME_HEIGHT:
             values["frame_height"] = value
         elif number == FRAME_DETECTIONS:
-            detections.append(_detection(value))
+            detections.append(_detection(_message(wire_type, value)))
         elif number == FRAME_CLASSIFICATIONS:
-            classifications.append(_classification(value))
+            classifications.append(_classification(_message(wire_type, value)))
     return DetectionFrame(
         **values,
         detections=tuple(detections),

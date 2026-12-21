@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-from .protocol import METADATA_LENGTH, FrameMetadata, roundup
+from .assembler import AssembledFrame, AssemblerBase
+from .protocol import ALIGNMENT, METADATA_LENGTH, FrameMetadata
 
 ETHERTYPE_COE = 0x22F0
 ETHERNET_HEADER_LENGTH = 14
@@ -102,6 +103,18 @@ class CoePacket:
         )
 
 
+def coe_payload_size_for_mtu(mtu: int) -> int:
+    """Returns the COE payload bytes per packet for an MTU.
+
+    Args:
+        mtu: Link MTU in bytes.
+
+    Returns:
+        Payload size in bytes, a multiple of 128.
+    """
+    return (mtu - COE_HEADER_LENGTH) // ALIGNMENT * ALIGNMENT
+
+
 @dataclass
 class CoeExpectations:
     """What the host configured for the COE stream."""
@@ -112,24 +125,7 @@ class CoeExpectations:
     destination_mac: bytes
 
 
-@dataclass
-class CoeFrame:
-    """A COE frame closed by a FRAME_END packet."""
-
-    data: bytes
-    metadata: FrameMetadata
-    packets: int
-    bytes_received: int
-    psn_gaps: int
-    issues: list[str] = field(default_factory=list)
-
-    @property
-    def complete(self) -> bool:
-        """True when every byte arrived and no protocol issue was found."""
-        return self.bytes_received == self.metadata.bytes_written and not self.issues
-
-
-class CoeAssembler:
+class CoeAssembler(AssemblerBase):
     """Reassembles COE packets into frames with strict per-packet checks."""
 
     def __init__(self, expectations: CoeExpectations) -> None:
@@ -138,30 +134,10 @@ class CoeAssembler:
         Args:
             expectations: Configured stream parameters.
         """
+        super().__init__(expectations.frame_size, PSN_MODULO)
         self.expectations = expectations
-        self._metadata_offset = roundup(expectations.frame_size, 128)
-        self._buffer = bytearray(self._metadata_offset + METADATA_LENGTH)
-        self._view = memoryview(self._buffer)
-        self._next_psn: int | None = None
-        self._synchronized = False
-        self._bytes_received = 0
-        self._packets = 0
-        self._psn_gaps = 0
-        self._next_offset = 0
-        self._issues: list[str] = []
 
-    def _reset_frame(self) -> None:
-        self._bytes_received = 0
-        self._packets = 0
-        self._psn_gaps = 0
-        self._next_offset = 0
-        self._issues = []
-
-    def _issue(self, text: str) -> None:
-        if len(self._issues) < 8:
-            self._issues.append(text)
-
-    def handle(self, packet: CoePacket) -> CoeFrame | None:
+    def handle(self, packet: CoePacket) -> AssembledFrame | None:
         """Processes one packet.
 
         Args:
@@ -171,12 +147,13 @@ class CoeAssembler:
             The frame this packet closed, or None.
         """
         is_end = bool(packet.frame_flags & FLAG_FRAME_END)
+        starts_frame = packet.offset == 0 or bool(packet.frame_flags & FLAG_FRAME_START)
         if not self._synchronized:
             # Captures start mid-frame: skip until a packet starts a frame at offset 0.
             if is_end or packet.offset != 0:
                 return None
             self._synchronized = True
-        self._packets += 1
+        self._begin_packet(starts_frame)
         self._check_header(packet)
         payload_length = len(packet.payload)
 
@@ -194,13 +171,14 @@ class CoeAssembler:
                 self._issue(
                     f"psn {packet.psn}: FRAME_END does not end at the metadata slot"
                 )
+            # Zero padding up to the 128-byte boundary separates data and metadata.
             data_length = max(
-                0, min(payload_length, self.expectations.frame_size - packet.offset)
+                0,
+                min(payload_length - METADATA_LENGTH, self.frame_size - packet.offset),
             )
-            data_length = min(data_length, payload_length - METADATA_LENGTH)
         else:
             data_length = payload_length
-            if packet.offset + payload_length < self.expectations.frame_size and (
+            if packet.offset + payload_length < self.frame_size and (
                 payload_length != self.expectations.payload_size
             ):
                 self._issue(
@@ -208,31 +186,17 @@ class CoeAssembler:
                 )
 
         if data_length > 0:
-            self._store(packet, data_length)
+            self._store(packet.psn, packet.offset, packet.payload, data_length)
         if not is_end:
             return None
 
         metadata = FrameMetadata.parse(packet.payload, payload_length - METADATA_LENGTH)
-        padding = packet.payload[data_length : payload_length - METADATA_LENGTH]
-        if any(padding):
-            self._issue("non-zero padding before metadata")
+        self._check_padding(packet.payload, data_length)
         self._check_frame_end(packet, metadata)
-        frame = CoeFrame(
-            data=bytes(self._view[: self.expectations.frame_size]),
-            metadata=metadata,
-            packets=self._packets,
-            bytes_received=self._bytes_received,
-            psn_gaps=self._psn_gaps,
-            issues=self._issues,
-        )
-        self._reset_frame()
-        return frame
+        return self._close_frame(metadata)
 
     def _check_header(self, packet: CoePacket) -> None:
-        if self._next_psn is not None and packet.psn != self._next_psn:
-            self._psn_gaps += 1
-            self._issue(f"psn {packet.psn}: expected {self._next_psn}")
-        self._next_psn = (packet.psn + 1) % PSN_MODULO
+        self._check_psn(packet.psn)
         if packet.destination != self.expectations.destination_mac:
             self._issue(f"psn {packet.psn}: destination {packet.destination.hex(':')}")
         if packet.acf_message_type_byte != ACF_MESSAGE_TYPE_BYTE:
@@ -249,24 +213,6 @@ class CoeAssembler:
                 self._issue(f"psn {packet.psn}: frame starts at offset {packet.offset}")
             if not single_packet and not packet.frame_flags & FLAG_FRAME_START:
                 self._issue(f"psn {packet.psn}: first packet without FRAME_START")
-        elif packet.frame_flags & FLAG_FRAME_START:
-            self._issue(f"psn {packet.psn}: FRAME_START in the middle of a frame")
-
-    def _store(self, packet: CoePacket, length: int) -> None:
-        if packet.offset != self._next_offset:
-            self._issue(
-                f"psn {packet.psn}: offset {packet.offset}, "
-                f"expected {self._next_offset}"
-            )
-        end = packet.offset + length
-        if end > self.expectations.frame_size:
-            self._issue(
-                f"psn {packet.psn}: write [{packet.offset}, {end}) outside frame"
-            )
-            return
-        self._view[packet.offset : end] = packet.payload[:length]
-        self._bytes_received += length
-        self._next_offset = end
 
     def _check_frame_end(self, packet: CoePacket, metadata: FrameMetadata) -> None:
         if metadata.psn != packet.psn:
@@ -277,14 +223,7 @@ class CoeAssembler:
         ):
             self._issue(
                 f"header frame number {packet.header_frame_number} != "
-                f"metadata frame number {metadata.frame_number} mod 4"
+                f"metadata frame number {metadata.frame_number} mod "
+                f"{HEADER_FRAME_NUMBER_MODULO}"
             )
-        if metadata.bytes_written != self.expectations.frame_size:
-            self._issue(
-                f"bytes_written {metadata.bytes_written} "
-                f"!= {self.expectations.frame_size}"
-            )
-        if self._bytes_received != metadata.bytes_written:
-            self._issue(
-                f"received {self._bytes_received} of {metadata.bytes_written} bytes"
-            )
+        self._check_byte_counts(metadata)

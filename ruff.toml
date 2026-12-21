@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
+line-length = 88
+target-version = "py310"
+# Lets import sorting treat the in-repo packages as first party.
+src = [".", "tools/hsb-dev-receiver", "thor"]
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+
+[lint.per-file-ignores]
+"**/tests/*" = ["E501"]

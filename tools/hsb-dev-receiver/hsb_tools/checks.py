@@ -14,6 +14,8 @@ from .protocol import JAMCRC_XOR, FrameMetadata
 
 MAX_RECORDED_ISSUES = 50
 NANOSECONDS_PER_MILLISECOND = 1e6
+FRAME_NUMBER_MODULO = 1 << 32
+COUNTER_MASK = FRAME_NUMBER_MODULO - 1
 
 
 class ReceivedFrame(Protocol):
@@ -38,6 +40,7 @@ class StreamReport:
     frames_with_protocol_issues: int = 0
     frames_incomplete: int = 0
     frames_lost: int = 0
+    sender_restarts: int = 0
     pattern_failures: int = 0
     crc_failures: int = 0
     counter_offset_changes: int = 0
@@ -73,6 +76,7 @@ class StreamReport:
             "frames_incomplete": self.frames_incomplete,
             "frames_with_protocol_issues": self.frames_with_protocol_issues,
             "frames_lost": self.frames_lost,
+            "sender_restarts": self.sender_restarts,
             "pattern_failures": self.pattern_failures,
             "crc_failures": self.crc_failures,
             "counter_offset_changes": self.counter_offset_changes,
@@ -93,11 +97,12 @@ class StreamReport:
 
     @property
     def passed(self) -> bool:
-        """True when every received frame was intact and nothing was lost."""
+        """True when every frame was intact, none was lost and the sender kept going."""
         return (
             self.frames > 0
             and self.frames_content_ok == self.frames
             and self.frames_lost == 0
+            and self.sender_restarts == 0
             and self.counter_offset_changes == 0
             and self.timestamp_regressions == 0
         )
@@ -165,12 +170,7 @@ class StreamChecker:
         report.packets_per_frame.add(frame.packets)
         ok = True
 
-        if self._last_frame_number is not None:
-            gap = (number - self._last_frame_number - 1) & 0xFFFFFFFF
-            if gap:
-                report.frames_lost += gap
-                report.record(f"frame {number}: {gap} frame(s) missing before it")
-        self._last_frame_number = number
+        self._check_frame_number(number)
 
         complete = frame.bytes_received == metadata.bytes_written and not frame.issues
         if frame.bytes_received != metadata.bytes_written:
@@ -195,6 +195,26 @@ class StreamChecker:
         if ok:
             report.frames_content_ok += 1
         return ok
+
+    def _check_frame_number(self, number: int) -> None:
+        report = self.report
+        previous = self._last_frame_number
+        self._last_frame_number = number
+        if previous is None:
+            return
+        # Frame numbers wrap at 32 bits; a step back of up to half the range is a
+        # sender restart, not ~4e9 lost frames.
+        step = (number - previous) % FRAME_NUMBER_MODULO
+        if step == 1:
+            return
+        if step == 0 or step >= FRAME_NUMBER_MODULO // 2:
+            report.sender_restarts += 1
+            report.record(f"frame {number}: frame number went back from {previous}")
+            self._counter_offset = None
+            return
+        gap = step - 1
+        report.frames_lost += gap
+        report.record(f"frame {number}: {gap} frame(s) missing before it")
 
     def _check_timing(self, number: int, metadata: FrameMetadata) -> bool:
         report = self.report
@@ -242,7 +262,7 @@ class StreamChecker:
             # A header that survived packet loss may belong to another frame; only
             # complete frames are trusted for the counter relationship.
             return True
-        offset = (result.header.counter - number) & 0xFFFFFFFF
+        offset = (result.header.counter - number) & COUNTER_MASK
         if self._counter_offset is not None and offset != self._counter_offset:
             report.counter_offset_changes += 1
             report.record(

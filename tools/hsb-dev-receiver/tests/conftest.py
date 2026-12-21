@@ -4,15 +4,9 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from hsb_tools.patterns import PatternType, build_frame  # noqa: E402
+from hsb_tools.patterns import PatternType, build_frame
 
 SMALL_WIDTH = 64
 SMALL_HEIGHT = 32  # 3072-byte NV12 frames: three 1408-byte packets

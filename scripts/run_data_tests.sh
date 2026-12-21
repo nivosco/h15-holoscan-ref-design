@@ -59,18 +59,19 @@ start_sender() {
 }
 
 capture_on_board() {
+    # Captures on the board and copies the pcap here; returns non-zero on failure.
     local filter="$1"
     "${SSH[@]}" "rm -f /tmp/hsb.pcap; timeout 60 tcpdump -i eth0 -s 0 -B 32768 \
         -c ${CAPTURE_PACKETS} -w /tmp/hsb.pcap '${filter}' 2>&1 | tail -3" \
-        > "${OUTPUT_DIR}/tcpdump_${TEST_NAME}.log"
-    scp -q -o BatchMode=yes "root@${BOARD_IP}:/tmp/hsb.pcap" "${OUTPUT_DIR}/${TEST_NAME}.pcap"
+        > "${OUTPUT_DIR}/tcpdump_${TEST_NAME}.log" || return 1
+    scp -q -o BatchMode=yes "root@${BOARD_IP}:/tmp/hsb.pcap" \
+        "${OUTPUT_DIR}/${TEST_NAME}.pcap" || return 1
 }
 
 pass_fail() { if [[ "$1" -eq 0 ]]; then echo PASS; else echo FAIL; fi; }
 
 log "preflight: ${BOARD_IP}"
-"${SSH[@]}" 'ifconfig eth0 broadcast 10.0.0.255 >/dev/null 2>&1 || true;
-    command -v hsb-synthetic-sender >/dev/null && command -v tcpdump >/dev/null' \
+"${SSH[@]}" 'command -v hsb-synthetic-sender >/dev/null && command -v tcpdump >/dev/null' \
     || { echo "board unreachable or tools missing"; exit 1; }
 HOST_MAC="$(host_mac)"
 echo "host MAC ${HOST_MAC}, results in ${OUTPUT_DIR}"
@@ -80,8 +81,7 @@ for pattern in "${PATTERNS[@]}"; do
     board_hash="$("${SSH[@]}" "hsb-synthetic-sender --pattern ${pattern} --dump /tmp/dump.nv12 \
         && sha256sum /tmp/dump.nv12" | cut -d' ' -f1)"
     python_hash="$(cd "${TOOLS}" && python3 -c "
-import hashlib, sys
-sys.path.insert(0, '.')
+import hashlib
 from hsb_tools.patterns import PatternType, build_frame
 print(hashlib.sha256(build_frame(PatternType['${pattern^^}'], 0, 1280, 720)).hexdigest())")"
     if [[ -n "${board_hash}" && "${board_hash}" == "${python_hash}" ]]; then
@@ -113,27 +113,39 @@ start_sender 40 --pattern prbs --fps "${CAPTURE_FPS}"
     --no-verify > "${OUTPUT_DIR}/${TEST_NAME}_receiver.log" 2>&1) &
 RECEIVER_PID=$!
 sleep 4
-capture_on_board "udp src port 12288"
+capture_status=0
+capture_on_board "udp src port 12288" || capture_status=$?
 wait "${RECEIVER_PID}" || true
 wait "${SENDER_PID}" || true
-set +e
-(cd "${TOOLS}" && python3 hsb_pcap_check.py --check-crc "${OUTPUT_DIR}/${TEST_NAME}.pcap" \
-    --report "${OUTPUT_DIR}/${TEST_NAME}.json" > "${OUTPUT_DIR}/${TEST_NAME}.log" 2>&1)
-record "${TEST_NAME}" "$(pass_fail $?)"
-set -e
+if [[ "${capture_status}" -ne 0 ]]; then
+    record "${TEST_NAME}" "FAIL (capture)"
+else
+    set +e
+    (cd "${TOOLS}" && python3 hsb_pcap_check.py --check-crc \
+        "${OUTPUT_DIR}/${TEST_NAME}.pcap" --report "${OUTPUT_DIR}/${TEST_NAME}.json" \
+        > "${OUTPUT_DIR}/${TEST_NAME}.log" 2>&1)
+    record "${TEST_NAME}" "$(pass_fail $?)"
+    set -e
+fi
 
 log "4. COE capture on the board (${CAPTURE_FPS} fps), offline check"
 for pattern in prbs bars; do
     TEST_NAME="coe-pcap-${pattern}"
     start_sender 40 --transport coe --pattern "${pattern}" --fps "${CAPTURE_FPS}"
-    (cd "${TOOLS}" && python3 hsb_dev_receiver.py --check-crc --device-ip "${BOARD_IP}" \
+    # In COE mode the host tool only configures and holds the stream.
+    (cd "${TOOLS}" && python3 hsb_dev_receiver.py --device-ip "${BOARD_IP}" \
         --transport coe --host-mac "${HOST_MAC}" --seconds 30 \
         > "${OUTPUT_DIR}/${TEST_NAME}_host.log" 2>&1) &
     HOST_PID=$!
     sleep 4
-    capture_on_board "ether proto 0x22f0"
+    capture_status=0
+    capture_on_board "ether proto 0x22f0" || capture_status=$?
     wait "${HOST_PID}" || true
     wait "${SENDER_PID}" || true
+    if [[ "${capture_status}" -ne 0 ]]; then
+        record "${TEST_NAME}" "FAIL (capture)"
+        continue
+    fi
     set +e
     (cd "${TOOLS}" && python3 hsb_pcap_check.py --check-crc "${OUTPUT_DIR}/${TEST_NAME}.pcap" \
         --transport coe --host-mac "${HOST_MAC}" --save-dir "${OUTPUT_DIR}/frames-${TEST_NAME}" \

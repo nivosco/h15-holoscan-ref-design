@@ -114,3 +114,11 @@ def test_counts_undecodable_messages(joiner: MetadataJoiner) -> None:
 
     assert joiner.report.decode_errors == 1
     assert not joiner.report.passed
+
+
+def test_sub_message_with_wrong_wire_type_is_a_decode_error(
+    joiner: MetadataJoiner,
+) -> None:
+    joiner.add_message(b"\x20\x05")  # detections field sent as a varint
+
+    assert joiner.report.decode_errors == 1
