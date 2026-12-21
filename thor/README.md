@@ -21,7 +21,8 @@ H15 --ZMQ detections----> detection thread ----^
     drawn.
 
 The frame checks, NV12 conversion, box drawing and detection matching live in
-`frame_overlay.py`. That module has no Holoscan dependency, so its tests run on any host:
+`frame_overlay.py`. That module has no Holoscan dependency, so its tests run on any host
+once `hsb_tools` is installed (see Requirements):
 
 ```
 pytest thor/tests
@@ -36,7 +37,14 @@ pytest thor/tests
     -   x86_64 Linux with an NVIDIA GPU.
 
     Both provide `holoscan`, `hololink`, `capture_metadata`, `cupy` and `cuda-python`.
--   `pyzmq` for `--detections` (`pip install pyzmq`).
+-   The `hsb_tools` package from this repository, which decodes the detection metadata and
+    receives it over ZMQ. Install it, with `pyzmq` for `--detections`, into the Python
+    that runs the viewer:
+
+    ```
+    python3 -m pip install -e "tools/hsb-dev-receiver[detections]"
+    ```
+
 -   A 1GbE-capable host port wired to the H15, with an address in the H15's subnet:
 
     ```
@@ -64,21 +72,29 @@ python3 thor/h15_hsb_viewer.py --coe-interface <nic> --detections
 | `--frame-limit N`            | Exit after N frames                                      |
 | `--stall-timeout-ms MS`      | Treat the stream as lost after MS without a frame (3000) |
 | `--no-reconnect`             | Exit when the stream is lost instead of reconnecting     |
+| `--reset`                    | Reset the HSB device before streaming                    |
+| `--log-level LEVEL`          | `DEBUG`, `INFO` (default), `WARNING`, `ERROR`            |
 
 The application prints one line per second, for example
-`fps=60.0 short=0 gaps=0 crc_bad=0 det_msgs=3412 exact=58 recent=2 boxes=120`:
+`fps=60.0 short=0 gaps=0 crc_bad=0 det_msgs=3412 decode_errors=0 exact=58 recent=2 boxes=120`:
 
 -   `short`: frames that arrived incomplete.
--   `gaps`: jumps in the sender's frame number, that is frames lost on the way.
+-   `gaps`: jumps in the sender's frame number. Each jump counts once, however many frames
+    it skipped.
 -   `crc_bad`: frames whose CRC did not match. The metadata carries CRC-32/JAMCRC, as the HSB
-    FPGA does, so the check is `zlib.crc32(frame) == crc ^ 0xFFFFFFFF`.
--   `exact` and `recent`: frames drawn with their own detections, or with the newest earlier
-    message.
+    FPGA does, so the check is `zlib.crc32(frame) == crc ^ 0xFFFFFFFF`. It reads `off`
+    without `--check-crc`.
+-   `det_msgs` and `decode_errors` (with `--detections`): detection messages received and
+    messages that could not be decoded, since the viewer started.
+-   `exact` and `recent`: frames matched to their own detections, or to the newest earlier
+    message. They are counted with `--no-display` too.
+-   `boxes`: detection boxes matched to the frames.
 
 When the stream stops, for example because the cable is pulled or the sender restarts, the
 receiver ends the session after `--stall-timeout-ms`. The viewer then waits for the H15 to
 announce itself again and starts a new session. The frame-number check starts again with each
 session, so the outage itself is not counted as gaps.
 
-At exit the viewer prints the run totals. The exit code is 0 when frames arrived and none
-were short or failed the CRC.
+At exit the viewer prints the run totals, which include `detection_messages`,
+`decode_errors`, `joined` (exact matches) and `reconnects`. The exit code is 0 when frames
+arrived and none were short or failed the CRC.

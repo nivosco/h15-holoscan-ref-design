@@ -1,31 +1,28 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
-import sys
+"""Frame checks, NV12 conversion, box drawing and detection matching of the viewer."""
+
+from __future__ import annotations
+
 import zlib
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(
-    0, str(Path(__file__).resolve().parents[2] / "tools" / "hsb-dev-receiver")
-)
-
-from frame_overlay import (  # noqa: E402
+from frame_overlay import (
     LABEL_COLORS,
     Box,
-    JAMCRC_XOR,
     DetectionCache,
     FrameChecker,
     boxes_from_detections,
     draw_boxes,
     isp_timestamp_ns,
-    nv12_frame_size,
     nv12_to_rgb,
 )
-from hsb_tools.detections import Bbox, Detection, DetectionFrame  # noqa: E402
+from hsb_tools.detections import Bbox, Detection, DetectionFrame
+from hsb_tools.patterns import nv12_frame_size
+from hsb_tools.protocol import JAMCRC_XOR
 
 WIDTH = 64
 HEIGHT = 32
@@ -212,12 +209,16 @@ def test_frame_checker_reports_once_per_interval(checker: FrameChecker) -> None:
     checker.observe_detections(exact=True, box_count=2)
     checker.observe_detections(exact=False, box_count=1)
     checker.observe_detections(exact=None, box_count=0)
+    for decoded in (True, True, False):
+        checker.observe_detection_message(decoded)
 
     assert checker.report(now_s=0.5) is None
-    line = checker.report(now_s=1.0, detection_messages=7)
+    line = checker.report(now_s=1.0, with_detections=True)
 
     assert line == (
-        "fps=30.0 short=0 gaps=0 crc_bad=0 det_msgs=7 exact=1 recent=1 boxes=3"
+        "fps=30.0 short=0 gaps=0 crc_bad=0 det_msgs=3 decode_errors=1"
+        " exact=1 recent=1 boxes=3"
     )
+    assert checker.totals.decode_errors == 1
     assert checker.totals.joined == 1
     assert checker.report(now_s=1.5) is None
