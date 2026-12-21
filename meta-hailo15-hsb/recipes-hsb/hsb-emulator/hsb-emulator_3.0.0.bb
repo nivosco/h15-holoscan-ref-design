@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
+
 SUMMARY = "NVIDIA Holoscan Sensor Bridge emulator (CUDA-free build for Hailo-15)"
 HOMEPAGE = "https://github.com/nvidia-holoscan/holoscan-sensor-bridge"
 LICENSE = "Apache-2.0"

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
+
 project('hsb-synthetic-sender', 'cpp',
     version: '0.1.0',
     license: 'MIT',

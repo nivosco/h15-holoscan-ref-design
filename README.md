@@ -9,6 +9,7 @@
 - [Block Diagram](#block-diagram)
 - [Quick Start](#quick-start)
 - [Building from Source](#building-from-source)
+  - [Flashing the Image](#flashing-the-image)
 - [Design Description](#design-description)
 - [Testing without a Jetson](#testing-without-a-jetson)
 - [Release Notes](#release-notes)
@@ -55,19 +56,97 @@ The design is tied to the exact hardware and software versions listed below.
 Pre-built images are not released yet. Once they are, the steps are:
 
 1. Download the pre-built image for your board from the release page (link added at release).
-2. Flash the image to the Hailo-15 SBC:
-    - Hailo-15L: TBD
-    - Hailo-15H: TBD
+2. Flash the image to the Hailo-15 SBC. See [Flashing the Image](#flashing-the-image).
 3. Connect the Hailo-15 SBC to the NVIDIA Jetson AGX Thor over the 1GbE link listed in
    [Hardware Used](#hardware-used).
 4. Power on the Hailo-15 SBC. The sender starts automatically and waits for the Jetson.
 5. Start the receiver application on the Jetson. See [thor/README.md](thor/README.md).
 
 ## Building from Source
-TBD
+The image is the Hailo-15 BSP v1.13.0 development image (`core-image-hailo-dev`) with the
+`meta-hailo15-hsb` layer from this repository added. The build needs a Linux host set up for
+Yocto kirkstone and the [kas](https://pypi.org/project/kas/) tool, as the
+[meta-hailo-soc](https://github.com/hailo-ai/meta-hailo-soc) README describes.
+
+```bash
+git clone --branch v1.13.0 https://github.com/hailo-ai/meta-hailo-soc.git
+git clone https://github.com/nivosco/h15-holoscan-ref-design.git
+cd meta-hailo-soc
+kas checkout kas/hailo15l-sbc.yml        # Hailo-15H SBC rev3.1: kas/hailo15-sbc-rev3-1.yml
+source poky/oe-init-build-env
+bitbake-layers add-layer ../../h15-holoscan-ref-design/meta-hailo15-hsb
+bitbake core-image-hailo-dev hailo-update-image
+```
+
+The layer adds `packagegroup-hailo15-hsb` to `core-image-hailo-dev`. The update image is
+`build/tmp/deploy/images/<machine>/hailo-update-image-<machine>.swu`. Running `kas` again
+rewrites `build/conf/bblayers.conf`, so run `bitbake-layers add-layer` again after it. See
+[meta-hailo15-hsb/README.md](meta-hailo15-hsb/README.md) for the layer contents.
+
+### Flashing the Image
+A board that runs a Hailo-15 BSP image can update itself over TFTP:
+
+1. Serve the `.swu` file from a TFTP server on a host on the board's network, under the name
+   `hailo-update-image-<machine>.swu`. U-Boot asks for exactly that name.
+2. On the board, run `/etc/run_swupdate.sh --batch --server <tftp-server-ip>`. The board
+   reboots, writes the image and boots into it.
+3. Check `/etc/build-info` on the board for the expected `BUILD_TIME`.
+
+The update replaces the root file system, including `/home/root` and `authorized_keys`. For
+the first installation on a new board, follow the Hailo-15 SBC documentation in the
+[Hailo Developer Zone](https://hailo.ai/developer-zone/documentation/).
 
 ## Design Description
-TBD
+
+### Hailo-15 sender
+`h15-hsb-sender` (`h15/app/hsb_od_sender/`) is one media library application:
+
+- The frontend produces two streams from the IMX678: `sink0`, 1280x720 NV12, sent over HSB,
+  and `sink1`, 1920x1080, the detection input.
+- `sink1` feeds Hailo's tiled detection and tracking pipeline, the same one as in the Hailo
+  analytics detection case study: YOLOv8s on Hailo-15H, YOLOv8n on Hailo-15L. The detections
+  of each frame are published as a `hailo_analytics.Frame` protobuf message on a ZMQ PUB
+  socket, port 7000.
+- The HSB stage packs each `sink0` frame (separate Y and UV buffers) into one contiguous NV12
+  frame and sends it with the HSB Emulator over COE (IEEE 1722B, the Jetson AGX Thor
+  transport) or RoCEv2. The frame metadata carries the frame's ISP timestamp and its
+  CRC-32/JAMCRC, as an HSB FPGA sends them. The detection message carries the same ISP
+  timestamp, so the host matches detections to frames exactly.
+- The sender is the HSB device: the host discovers it by its BOOTP broadcasts on the link,
+  configures the stream, and receives frames only after that. Frames before then are dropped.
+
+Two safeguards keep the stream at 60 fps and recoverable:
+
+- **Frame-rate guard.** It measures the camera frame rate and corrects the IMX678 exposure
+  when the driver leaves the sensor slower than the target (see Issue 002).
+- **Send watchdog.** A send that stays blocked for 5 seconds, for example after a link outage,
+  makes the sender exit so the init script restarts it (see Issue 003).
+
+### Service
+`/etc/init.d/h15-hsb-sender` starts the sender at boot and restarts it whenever it exits. Its
+settings, including how to disable it, are in `/etc/default/h15-hsb-sender`. Before each start,
+`h15-hsb-make-config` writes the media library configuration to `/run/h15-hsb/`. It derives it
+from the board's stock daylight profile and the detected SoC, and leaves the stock files
+unchanged. The sender logs to syslog with the tag `h15-hsb-sender`.
+
+### Host
+The Holoscan application in [thor/](thor/README.md) receives the stream with the stock HSB
+`LinuxCoeReceiverOp`, checks each frame (size, frame number sequence, optionally CRC), draws
+the detections and displays the result with Holoviz. It reconnects by itself after the sender
+restarts.
+
+### Repository layout
+| Path | Contents |
+|---|---|
+| `h15/app/hsb_od_sender/` | Hailo-15 sender and its configuration script |
+| `h15/common/` | Header-only code shared by the Hailo-15 programs |
+| `h15/tools/hsb_synthetic_sender/` | Test-pattern sender for data-path verification |
+| `h15/third_party/hsb-emulator/` | Notes on the patched HSB Emulator |
+| `meta-hailo15-hsb/` | Yocto layer that builds all Hailo-15 software into the image |
+| `thor/` | Holoscan viewer for the Jetson AGX Thor or an x86 GPU host |
+| `tools/hsb-dev-receiver/` | Python host tools and checkers for development without a Jetson |
+| `scripts/` | Data-path test runner |
+| `docs/` | Data verification guide |
 
 ## Testing without a Jetson
 The data path can be verified with only a Linux PC (or WSL) on the same 1GbE link: synthetic test
@@ -88,7 +167,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 The camera pipeline on the Hailo-15 skips a single frame about once or twice an hour at 60 fps. The gap shows as a missing ISP timestamp interval; the network and the sender do not lose frames.
 
 **Issue 002: the camera starts at 58 fps after boot.**
-The IMX678 driver in BSP v1.13.0 sets a frame length for the default exposure that gives about 58 fps on the first stream after boot. The sender measures the frame rate and, within about 10 seconds, shortens the exposure once to bring the camera to 60 fps. It logs this as `sensor frame rate guard` in syslog.
+The IMX678 driver in BSP v1.13.0 sets a frame length for the default exposure that gives about 58 fps on the first stream after boot. The sender measures the frame rate and, within about 10 seconds, shortens the exposure to bring the camera to 60 fps (at most 3 attempts per run). It logs this as `sensor frame rate guard` in syslog.
 
 **Issue 003: the receiver must reconnect after a link outage.**
 If a send stays blocked for 5 seconds after a link outage, the sender exits and the init script restarts it. The restarted sender is a new HSB device session, so the Jetson application must enumerate and configure it again. The application in [thor/](thor/README.md) does this automatically.

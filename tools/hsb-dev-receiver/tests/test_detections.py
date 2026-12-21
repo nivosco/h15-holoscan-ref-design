@@ -10,6 +10,7 @@ import pytest
 from metadata_encoder import _bytes, _uint, encode_frame
 
 from hsb_tools.detections import (
+    MAX_DETECTION_DEPTH,
     Bbox,
     Detection,
     DetectionFrame,
@@ -67,8 +68,23 @@ def test_skips_unknown_and_landmark_fields() -> None:
         b"\x22\x10\x0a",  # detection longer than the message
         b"\x0b",  # group wire type
         b"\x22\x02\x15\x00",  # confidence with a truncated float
+        b"\x20\x05",  # detection sent as a varint instead of a sub-message
+        b"\x22\x02\x18\x01",  # bbox sent as a varint
+        b"\x22\x02\x28\x01",  # child detection sent as a varint
+        b"\x32\x02\x10\x07",  # classification label sent as a varint
+        b"\x22\x01\x80",  # truncated varint inside a detection
+        b"\x08" + b"\xff" * 10 + b"\x01",  # varint longer than 64 bits
     ],
 )
 def test_rejects_malformed_messages(message: bytes) -> None:
     with pytest.raises(MetadataDecodeError):
         decode_frame(message)
+
+
+def test_rejects_detections_nested_too_deeply() -> None:
+    detection = Detection("leaf")
+    for _ in range(MAX_DETECTION_DEPTH + 2):
+        detection = Detection("parent", detections=(detection,))
+
+    with pytest.raises(MetadataDecodeError, match="nested"):
+        decode_frame(encode_frame(DetectionFrame(1, 640, 480, (detection,))))

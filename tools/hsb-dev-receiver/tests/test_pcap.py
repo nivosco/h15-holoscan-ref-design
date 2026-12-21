@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from emulator_model import (
     CoeEmulatorModel,
     RoceEmulatorModel,
@@ -16,7 +18,6 @@ from emulator_model import (
 )
 
 from hsb_tools.pcap import (
-    CapturedFrame,
     compute_icrc,
     icrc_matches,
     read_capture,
@@ -41,10 +42,10 @@ def run_checker(*args: str) -> subprocess.CompletedProcess:
 def test_icrc_detects_single_bit_flip(prbs_frames) -> None:
     payload = RoceEmulatorModel().stream(prbs_frames)[0]
     frame = ipv4_udp_ethernet(payload, UDP_PORT)
-    good = roce_datagram(CapturedFrame(0, frame))
+    good = roce_datagram(frame)
     corrupted = bytearray(frame)
     corrupted[100] ^= 0x01
-    bad = roce_datagram(CapturedFrame(0, bytes(corrupted)))
+    bad = roce_datagram(bytes(corrupted))
 
     assert icrc_matches(good)
     assert not icrc_matches(bad)
@@ -56,7 +57,7 @@ def test_icrc_ignores_variant_fields(prbs_frames) -> None:
     frame[14 + 8] = 1  # TTL changed by a router
     frame[14 + 10 : 14 + 12] = b"\x12\x34"  # IP checksum filled by the kernel
 
-    assert icrc_matches(roce_datagram(CapturedFrame(0, bytes(frame))))
+    assert icrc_matches(roce_datagram(bytes(frame)))
 
 
 def test_icrc_known_answer() -> None:
@@ -85,6 +86,24 @@ def test_pcap_reader_yields_frames(tmp_path, prbs_frames) -> None:
     frames = list(read_capture(capture))
 
     assert len(frames) == len(RoceEmulatorModel().stream(prbs_frames))
+
+
+def test_pcap_reader_accepts_big_endian_pcap(tmp_path) -> None:
+    frame = bytes(range(60))
+    header = struct.pack(">IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+    record = struct.pack(">IIII", 0, 0, len(frame), len(frame))
+    capture = tmp_path / "big_endian.pcap"
+    capture.write_bytes(header + record + frame)
+
+    assert list(read_capture(capture)) == [frame]
+
+
+def test_pcap_reader_rejects_unknown_magic(tmp_path) -> None:
+    capture = tmp_path / "not_a_capture.pcap"
+    capture.write_bytes(b"GIF89a" + bytes(64))
+
+    with pytest.raises(ValueError, match="not a pcap"):
+        list(read_capture(capture))
 
 
 def test_offline_checker_passes_clean_roce_capture(

@@ -9,8 +9,9 @@ against the synthetic sender's test pattern and protocol contract, and optionall
 displays or saves them. With --detections it also subscribes to the sender's
 detection metadata, checks it, joins it to the frames by ISP timestamp and draws it.
 
-COE: configures the stream towards --host-mac and holds it for --seconds so it can be
-captured (for example with tcpdump on the board) and checked with hsb_pcap_check.py.
+COE: only configures the stream towards --host-mac and holds it for --seconds. It does
+not receive or verify anything: capture the stream (for example with tcpdump on the
+board) and check the capture with hsb_pcap_check.py.
 """
 
 from __future__ import annotations
@@ -29,12 +30,11 @@ from hsb_tools.checks import StreamChecker
 from hsb_tools.metadata_feed import MetadataJoiner, MetadataSubscriber
 from hsb_tools.patterns import nv12_frame_size
 from hsb_tools.protocol import (
-    ALIGNMENT,
     DEFAULT_MTU,
     DEFAULT_QP,
     DEFAULT_RKEY,
     RocePacket,
-    roundup,
+    roce_page_size,
 )
 from hsb_tools.viewer import FrameSink
 
@@ -49,6 +49,18 @@ DEFAULT_ZMQ_PORT = 7000
 DISPLAY_DELAY_S = 0.3
 # Polling the metadata queue on every packet costs enough to drop packets at 720p60.
 METADATA_DRAIN_INTERVAL_S = 0.01
+COE_HOLD_POLL_S = 0.2
+# Options that act on received frames, which COE mode does not receive.
+ROCE_ONLY_OPTIONS = {
+    "show": "--show",
+    "save_dir": "--save-dir",
+    "save_failed": "--save-failed",
+    "detections": "--detections",
+    "report": "--report",
+    "check_crc": "--check-crc",
+    "no_verify": "--no-verify",
+    "allow_loss": "--allow-loss",
+}
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -64,7 +76,13 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--device-ip", help="accept only this device (default: first discovered)"
     )
-    parser.add_argument("--transport", choices=("roce", "coe"), default="roce")
+    parser.add_argument(
+        "--transport",
+        choices=("roce", "coe"),
+        default="roce",
+        help="roce: receive and verify; coe: only configure and hold the stream "
+        "for an external capture (default: roce)",
+    )
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--mtu", type=int, default=DEFAULT_MTU)
@@ -106,10 +124,22 @@ def parse_arguments() -> argparse.Namespace:
         action="store_true",
         help="pass if every complete frame was correct (lossy links such as a laptop)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.transport == "coe":
+        if not args.host_mac:
+            parser.error("--transport coe needs --host-mac")
+        rejected = [
+            flag for name, flag in ROCE_ONLY_OPTIONS.items() if getattr(args, name)
+        ]
+        if rejected:
+            parser.error(
+                f"{', '.join(rejected)} not supported with --transport coe, which only "
+                "holds the stream; check a capture with hsb_pcap_check.py instead"
+            )
+    return args
 
 
-def print_interval(stats: dict[str, float], elapsed_s: float) -> None:
+def print_interval(stats: dict[str, int], elapsed_s: float) -> None:
     """Prints one stats line.
 
     Args:
@@ -138,9 +168,6 @@ def hold_coe_stream(
     Returns:
         Process exit code.
     """
-    if not args.host_mac:
-        print("--transport coe needs --host-mac", file=sys.stderr)
-        return 2
     payload = host.configure_coe(
         control,
         host.parse_mac(args.host_mac),
@@ -155,7 +182,7 @@ def hold_coe_stream(
     deadline = time.monotonic() + args.seconds if args.seconds else None
     try:
         while deadline is None or time.monotonic() < deadline:
-            time.sleep(0.2)
+            time.sleep(COE_HOLD_POLL_S)
     except KeyboardInterrupt:
         pass
     return 0
@@ -192,7 +219,7 @@ def receive_roce(
         payload_size=payload_size,
         qp=DEFAULT_QP,
         rkey=DEFAULT_RKEY,
-        page_increment=roundup(frame_size, ALIGNMENT) + ALIGNMENT,
+        page_increment=roce_page_size(frame_size),
     )
     assembler = FrameAssembler(expectations)
     checker = StreamChecker(
@@ -279,6 +306,7 @@ def receive_roce(
 
     report = checker.report
     summary = report.summary()
+    summary["partial_frames_dropped"] = assembler.partial_frames_dropped
     summary["passed_strict"] = report.passed
     summary["passed_allowing_loss"] = report.passed_allowing_loss
     passed = report.passed_allowing_loss if args.allow_loss else report.passed

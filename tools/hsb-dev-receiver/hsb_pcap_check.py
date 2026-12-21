@@ -18,22 +18,25 @@ from pathlib import Path
 
 from hsb_tools.assembler import FrameAssembler, StreamExpectations
 from hsb_tools.checks import StreamChecker
-from hsb_tools.coe import CoeAssembler, CoeExpectations, CoePacket
+from hsb_tools.coe import (
+    FLAG_LINE_END,
+    CoeAssembler,
+    CoeExpectations,
+    CoePacket,
+    coe_payload_size_for_mtu,
+)
 from hsb_tools.host import parse_mac
 from hsb_tools.patterns import nv12_frame_size
 from hsb_tools.pcap import coe_ethernet_frame, icrc_matches, read_capture, roce_datagram
 from hsb_tools.protocol import (
-    ALIGNMENT,
     DEFAULT_MTU,
     DEFAULT_QP,
     DEFAULT_RKEY,
     RocePacket,
     payload_size_for_mtu,
-    roundup,
+    roce_page_size,
 )
 from hsb_tools.viewer import FrameSink
-
-COE_HEADER_OVERHEAD = 46
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -73,7 +76,7 @@ def parse_arguments() -> argparse.Namespace:
 
 def check_roce(
     args: argparse.Namespace, checker: StreamChecker, sink: FrameSink
-) -> dict:
+) -> dict[str, int]:
     """Verifies a RoCEv2 capture.
 
     Args:
@@ -82,7 +85,8 @@ def check_roce(
         sink: Frame sink for saving.
 
     Returns:
-        Packet-level counters.
+        Packet-level counters, including partial frames dropped after a lost
+        frame-end packet.
     """
     frame_size = nv12_frame_size(args.width, args.height)
     assembler = FrameAssembler(
@@ -91,7 +95,7 @@ def check_roce(
             payload_size=payload_size_for_mtu(args.mtu),
             qp=DEFAULT_QP,
             rkey=DEFAULT_RKEY,
-            page_increment=roundup(frame_size, ALIGNMENT) + ALIGNMENT,
+            page_increment=roce_page_size(frame_size),
         )
     )
     counters = {"datagrams": 0, "icrc_ok": 0, "icrc_bad": 0, "unparsed": 0}
@@ -108,12 +112,13 @@ def check_roce(
         frame = assembler.handle(packet)
         if frame is not None:
             sink.handle(frame.data, frame.metadata.frame_number, checker.add(frame))
+    counters["partial_frames_dropped"] = assembler.partial_frames_dropped
     return counters
 
 
 def check_coe(
     args: argparse.Namespace, checker: StreamChecker, sink: FrameSink
-) -> dict:
+) -> dict[str, int]:
     """Verifies a COE capture.
 
     Args:
@@ -122,10 +127,11 @@ def check_coe(
         sink: Frame sink for saving.
 
     Returns:
-        Packet-level counters.
+        Packet-level counters, including partial frames dropped after a lost
+        frame-end packet.
     """
     frame_size = nv12_frame_size(args.width, args.height)
-    payload_size = (args.mtu - COE_HEADER_OVERHEAD) // ALIGNMENT * ALIGNMENT
+    payload_size = coe_payload_size_for_mtu(args.mtu)
     assembler: CoeAssembler | None = None
     counters = {"coe_frames": 0, "unparsed": 0, "line_end_flags": 0}
     for captured in read_capture(args.capture):
@@ -137,7 +143,7 @@ def check_coe(
             counters["unparsed"] += 1
             continue
         counters["coe_frames"] += 1
-        counters["line_end_flags"] += 1 if packet.frame_flags & 0x10 else 0
+        counters["line_end_flags"] += 1 if packet.frame_flags & FLAG_LINE_END else 0
         if assembler is None:
             destination = (
                 parse_mac(args.host_mac) if args.host_mac else packet.destination
@@ -148,6 +154,9 @@ def check_coe(
         frame = assembler.handle(packet)
         if frame is not None:
             sink.handle(frame.data, frame.metadata.frame_number, checker.add(frame))
+    counters["partial_frames_dropped"] = (
+        assembler.partial_frames_dropped if assembler is not None else 0
+    )
     return counters
 
 

@@ -1,9 +1,13 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
+
 SUMMARY = "Hailo-15 object detection + tracking sender over Holoscan Sensor Bridge"
 LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+LIC_FILES_CHKSUM = "file://${WORKDIR}/LICENSE.md;md5=1666e82d89db999991fa8608cb30e243"
 
-FILESEXTRAPATHS:prepend := "${THISDIR}/../../../h15:"
-SRC_URI = "file://app/hsb_od_sender file://common \
+# The sources live outside the layer: h15/ for the code and the repository root for LICENSE.md.
+FILESEXTRAPATHS:prepend := "${THISDIR}/../../../h15:${THISDIR}/../../..:"
+SRC_URI = "file://app/hsb_od_sender file://common file://LICENSE.md \
            file://h15-hsb-sender.init \
            file://h15-hsb-sender.default \
           "
@@ -29,4 +33,6 @@ do_install:append() {
 
 CONFFILES:${PN} = "${sysconfdir}/default/h15-hsb-sender"
 
-RDEPENDS:${PN} += "python3-core python3-json initscripts-functions util-linux-logger"
+# h15-hsb-make-config needs argparse, pathlib and shutil (python3-core), json (python3-json)
+# and dataclasses, which the kirkstone Python manifest puts in python3-profile.
+RDEPENDS:${PN} += "python3-core python3-json python3-profile util-linux-logger"

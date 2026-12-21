@@ -26,7 +26,7 @@ enum class HsbTransport
 
 struct HsbSinkConfig
 {
-    HsbTransport transport = HsbTransport::RoCEv2;
+    HsbTransport transport = HsbTransport::COE;
     std::string source_ip;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -40,6 +40,8 @@ struct HsbSinkStats
     uint64_t frames_sent = 0;
     uint64_t frames_not_sent = 0;
     uint64_t send_errors = 0;
+    // Frames dropped without a send attempt while sending is paused after a failed send.
+    uint64_t frames_dropped_in_backoff = 0;
     uint64_t frames_skipped = 0;
     uint64_t bad_buffers = 0;
     uint64_t bytes_sent = 0;
@@ -76,7 +78,7 @@ class HsbSinkStage : public hailo_analytics::pipeline::ThreadedStage
 
   private:
     void apply_thread_policy();
-    void pack_frame(const HailoMediaLibraryBufferPtr &buffer);
+    bool pack_frame(const HailoMediaLibraryBufferPtr &buffer);
     bool send_frame(uint64_t isp_timestamp_ns, uint64_t &bytes_sent);
     void count_skipped_frames(uint64_t isp_timestamp_ns);
 

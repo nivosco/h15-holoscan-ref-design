@@ -16,14 +16,15 @@ from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any
 
+from hsb_tools.patterns import nv12_frame_size
+from hsb_tools.protocol import JAMCRC_XOR
+
 NANOSECONDS_PER_SECOND = 1_000_000_000
 RGB_CHANNELS = 3
 BOX_THICKNESS = 3
 MAX_CACHED_FRAMES = 240
 STATS_INTERVAL_S = 1.0
-
-# The HSB frame metadata carries CRC-32/JAMCRC, the bitwise inverse of zlib.crc32.
-JAMCRC_XOR = 0xFFFFFFFF
+CRC32_MASK = 0xFFFFFFFF
 
 # BT.601 limited-range YUV -> RGB, the conversion OpenCV's COLOR_YUV2RGB_NV12 uses.
 LUMA_OFFSET = 16.0
@@ -51,19 +52,6 @@ class Box:
     y_max: int
     label: str
     tracking_id: int | None = None
-
-
-def nv12_frame_size(width: int, height: int) -> int:
-    """Returns the size of an NV12 frame.
-
-    Args:
-        width: Frame width in pixels.
-        height: Frame height in pixels.
-
-    Returns:
-        Size in bytes.
-    """
-    return width * height * 3 // 2
 
 
 def isp_timestamp_ns(metadata: Any) -> int:
@@ -248,7 +236,10 @@ class DetectionCache:
 
 @dataclass
 class FrameTotals:
-    """Counters over a whole viewer run."""
+    """Counters over a whole viewer run.
+
+    ``gaps`` counts jumps in the sender's frame number, not the frames skipped.
+    """
 
     frames: int = 0
     short: int = 0
@@ -256,6 +247,8 @@ class FrameTotals:
     crc_bad: int = 0
     gaps: int = 0
     joined: int = 0
+    detection_messages: int = 0
+    decode_errors: int = 0
     reconnects: int = 0
 
     def failures(self) -> int:
@@ -342,11 +335,22 @@ class FrameChecker:
             True when they match.
         """
         self.totals.crc_checked += 1
-        if zlib.crc32(payload) == (metadata_crc ^ JAMCRC_XOR) & JAMCRC_XOR:
+        # The HSB metadata carries CRC-32/JAMCRC, the bitwise inverse of zlib.crc32.
+        if zlib.crc32(payload) == (metadata_crc ^ JAMCRC_XOR) & CRC32_MASK:
             return True
         self.totals.crc_bad += 1
         self._current_interval().crc_bad += 1
         return False
+
+    def observe_detection_message(self, decoded: bool) -> None:
+        """Counts one ZMQ detection message.
+
+        Args:
+            decoded: False when the message could not be decoded.
+        """
+        self.totals.detection_messages += 1
+        if not decoded:
+            self.totals.decode_errors += 1
 
     def observe_detections(self, exact: bool | None, box_count: int) -> None:
         """Counts the detection join of one frame.
@@ -366,12 +370,13 @@ class FrameChecker:
             interval.recent += 1
         interval.boxes += box_count
 
-    def report(self, now_s: float, detection_messages: int | None = None) -> str | None:
+    def report(self, now_s: float, with_detections: bool = False) -> str | None:
         """Returns a stats line once per STATS_INTERVAL_S and starts a new interval.
 
         Args:
             now_s: Monotonic time in seconds.
-            detection_messages: Total ZMQ messages so far, or None without ZMQ.
+            with_detections: Add the detection counters: run totals of ZMQ
+                messages and undecodable messages, and this interval's joins.
 
         Returns:
             The line, or None when the interval is not over yet.
@@ -385,9 +390,10 @@ class FrameChecker:
             f"fps={interval.frames / elapsed:.1f} short={interval.short} "
             f"gaps={interval.gaps} crc_bad={crc}"
         )
-        if detection_messages is not None:
+        if with_detections:
             line += (
-                f" det_msgs={detection_messages} exact={interval.exact}"
+                f" det_msgs={self.totals.detection_messages}"
+                f" decode_errors={self.totals.decode_errors} exact={interval.exact}"
                 f" recent={interval.recent} boxes={interval.boxes}"
             )
         self._interval = _Interval(start_s=now_s)

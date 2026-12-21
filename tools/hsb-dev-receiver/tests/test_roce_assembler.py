@@ -12,7 +12,14 @@ from emulator_model import RoceEmulatorModel
 from hsb_tools.assembler import FrameAssembler, StreamExpectations
 from hsb_tools.checks import StreamChecker
 from hsb_tools.patterns import PatternType, build_frame
-from hsb_tools.protocol import RocePacket, roundup
+from hsb_tools.protocol import (
+    BTH_RETH_LENGTH,
+    IMMEDIATE_LENGTH,
+    METADATA_LENGTH,
+    OPCODE_WRITE_ONLY_IMMEDIATE,
+    RocePacket,
+    roundup,
+)
 
 PAYLOAD_SIZE = 1408
 
@@ -29,7 +36,9 @@ def make_assembler(frame_size: int, payload_size: int = PAYLOAD_SIZE) -> FrameAs
     )
 
 
-def run(packets: list[bytes], width: int, height: int) -> StreamChecker:
+def feed(
+    packets: list[bytes], width: int, height: int
+) -> tuple[FrameAssembler, StreamChecker]:
     assembler = make_assembler(width * height * 3 // 2)
     checker = StreamChecker(width, height)
     for raw in packets:
@@ -38,7 +47,11 @@ def run(packets: list[bytes], width: int, height: int) -> StreamChecker:
         frame = assembler.handle(packet)
         if frame is not None:
             checker.add(frame)
-    return checker
+    return assembler, checker
+
+
+def run(packets: list[bytes], width: int, height: int) -> StreamChecker:
+    return feed(packets, width, height)[1]
 
 
 def test_clean_stream_passes(prbs_frames, small_size) -> None:
@@ -72,7 +85,7 @@ def test_embedded_and_separate_metadata_layouts(payload_size: int) -> None:
 
 def test_dropped_packet_is_detected(prbs_frames, small_size) -> None:
     packets = RoceEmulatorModel().stream(prbs_frames)
-    del packets[5]
+    del packets[4]  # middle packet of the second frame
 
     report = run(packets, *small_size).report
 
@@ -83,12 +96,60 @@ def test_dropped_packet_is_detected(prbs_frames, small_size) -> None:
 
 def test_dropped_frame_end_is_counted_as_lost_frame(prbs_frames, small_size) -> None:
     packets = RoceEmulatorModel().stream(prbs_frames)
-    frame_ends = [i for i, raw in enumerate(packets) if raw[0] == 0x2B]
+    frame_ends = [
+        i for i, raw in enumerate(packets) if raw[0] == OPCODE_WRITE_ONLY_IMMEDIATE
+    ]
     del packets[frame_ends[1]]
 
-    report = run(packets, *small_size).report
+    assembler, checker = feed(packets, *small_size)
+    report = checker.report
 
     assert report.frames_lost == 1
+    assert assembler.partial_frames_dropped == 1
+    # The next frame starts a fresh buffer instead of merging into the open one.
+    assert report.frames == len(prbs_frames) - 1
+    assert report.frames_complete == len(prbs_frames) - 1
+    assert report.frames_with_protocol_issues == 0
+    assert report.psn_gaps == 1
+
+
+@pytest.mark.parametrize("payload_size", [1408, 512])
+def test_frame_size_not_a_multiple_of_128(payload_size: int) -> None:
+    # 100x50 NV12 is 7500 bytes: 52 bytes of zero padding precede the metadata.
+    width, height = 100, 50
+    frames = [
+        build_frame(PatternType.PRBS, counter, width, height) for counter in range(3)
+    ]
+    packets = RoceEmulatorModel(payload_size=payload_size).stream(frames)
+
+    assembler = make_assembler(width * height * 3 // 2, payload_size)
+    checker = StreamChecker(width, height)
+    for raw in packets:
+        frame = assembler.handle(RocePacket.parse(memoryview(raw)))
+        if frame is not None:
+            checker.add(frame)
+
+    assert checker.report.frames == 3
+    assert checker.report.passed, checker.report.issues
+
+
+def test_non_zero_padding_before_metadata_is_reported() -> None:
+    width, height = 100, 50
+    frames = [
+        build_frame(PatternType.PRBS, counter, width, height) for counter in range(2)
+    ]
+    packets = RoceEmulatorModel().stream(frames)
+    frame_end = bytearray(packets[5])
+    dma_length = RocePacket.parse(memoryview(packets[5])).dma_length
+    last_padding_byte = (
+        BTH_RETH_LENGTH + IMMEDIATE_LENGTH + dma_length - METADATA_LENGTH - 1
+    )
+    frame_end[last_padding_byte] = 0x01
+    packets[5] = bytes(frame_end)
+
+    report = run(packets, width, height).report
+
+    assert any("padding" in issue for issue in report.issues)
 
 
 def test_reordered_packets_are_detected(prbs_frames, small_size) -> None:

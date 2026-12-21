@@ -89,6 +89,20 @@ def payload_size_for_mtu(mtu: int) -> int:
     return (mtu - ROCE_HEADER_OVERHEAD) // ALIGNMENT * ALIGNMENT
 
 
+def roce_page_size(frame_size: int) -> int:
+    """Returns the receive page size the host programs for a frame size.
+
+    Each page holds the frame, rounded up to 128 bytes, followed by the metadata.
+
+    Args:
+        frame_size: Frame size in bytes.
+
+    Returns:
+        Page size in bytes.
+    """
+    return roundup(frame_size, ALIGNMENT) + METADATA_LENGTH
+
+
 @dataclass(frozen=True)
 class FrameMetadata:
     """The 128-byte frame-end metadata block (big-endian on the wire)."""

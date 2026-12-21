@@ -31,7 +31,6 @@ static constexpr bool TRACE_PROCESSING = false;
 // A gap of more than one and a half frame intervals between ISP timestamps means frames were
 // dropped before this stage (leaky queue or frontend).
 static constexpr double SKIP_THRESHOLD_INTERVALS = 1.5;
-static constexpr int64_t NANOSECONDS_PER_SECOND = 1000000000;
 // After a failed send (for example with the cable unplugged), frames are dropped without sending
 // for this long, so an outage does not log an error for every frame.
 static constexpr auto SEND_RETRY_INTERVAL = std::chrono::seconds(1);
@@ -39,12 +38,19 @@ static constexpr auto SEND_RETRY_INTERVAL = std::chrono::seconds(1);
 HsbSinkStage::HsbSinkStage(std::string name, HsbSinkConfig config, size_t queue_size)
     : ThreadedStage(std::move(name), queue_size, LEAKY_QUEUE, TRACE_PROCESSING), m_config(std::move(config)),
       m_frame(static_cast<size_t>(m_config.width) * (m_config.height + m_config.height / UV_ROWS_DIVISOR)),
-      m_frame_interval(NANOSECONDS_PER_SECOND / m_config.fps)
+      m_frame_interval(m_config.fps > 0 ? std::chrono::nanoseconds(h15_hsb::NANOSECONDS_PER_SECOND / m_config.fps)
+                                        : std::chrono::nanoseconds::zero())
 {
 }
 
 AppStatus HsbSinkStage::init()
 {
+    if (m_config.width == 0 || m_config.height == 0 || m_config.height % UV_ROWS_DIVISOR != 0 || m_config.fps == 0)
+    {
+        std::fprintf(stderr, "hsb_sink: invalid stream %ux%u @ %u fps\n", m_config.width, m_config.height,
+                     m_config.fps);
+        return AppStatus::CONFIGURATION_ERROR;
+    }
     const auto source_ip = emulation::IPAddress_from_string(m_config.source_ip);
     if (m_config.transport == HsbTransport::COE)
     {
@@ -60,6 +66,10 @@ AppStatus HsbSinkStage::init()
 
 AppStatus HsbSinkStage::deinit()
 {
+    if (!m_data_plane)
+    {
+        return AppStatus::SUCCESS;
+    }
     m_hsb.stop();
     m_data_plane.reset();
     return AppStatus::SUCCESS;
@@ -124,10 +134,21 @@ void HsbSinkStage::count_skipped_frames(uint64_t isp_timestamp_ns)
     m_last_isp_timestamp_ns = isp_timestamp_ns;
 }
 
-void HsbSinkStage::pack_frame(const HailoMediaLibraryBufferPtr &buffer)
+// Returns false, without packing, if a plane is smaller than the configured stream needs.
+bool HsbSinkStage::pack_frame(const HailoMediaLibraryBufferPtr &buffer)
 {
     const uint32_t width = m_config.width;
     const uint32_t plane_rows[NV12_PLANE_COUNT] = {m_config.height, m_config.height / UV_ROWS_DIVISOR};
+    for (uint32_t plane : {Y_PLANE, UV_PLANE})
+    {
+        const size_t stride = buffer->get_plane_stride(plane);
+        const size_t needed_size = stride * (plane_rows[plane] - 1) + width;
+        if (buffer->get_plane_ptr(plane) == nullptr || stride < width || buffer->get_plane_size(plane) < needed_size)
+        {
+            return false;
+        }
+    }
+
     uint8_t *destination = m_frame.data();
     for (uint32_t plane : {Y_PLANE, UV_PLANE})
     {
@@ -146,6 +167,7 @@ void HsbSinkStage::pack_frame(const HailoMediaLibraryBufferPtr &buffer)
             destination += width;
         }
     }
+    return true;
 }
 
 bool HsbSinkStage::send_frame(uint64_t isp_timestamp_ns, uint64_t &bytes_sent)
@@ -181,7 +203,7 @@ AppStatus HsbSinkStage::process(hailo_analytics::pipeline::BufferPtr data)
     if (std::chrono::steady_clock::now() < m_next_send_attempt)
     {
         std::lock_guard<std::mutex> lock(m_stats_mutex);
-        m_stats.send_errors++;
+        m_stats.frames_dropped_in_backoff++;
         return AppStatus::SUCCESS;
     }
 
@@ -192,8 +214,14 @@ AppStatus HsbSinkStage::process(hailo_analytics::pipeline::BufferPtr data)
         return AppStatus::DMA_ERROR;
     }
     const auto send_start = std::chrono::steady_clock::now();
-    pack_frame(buffer);
+    const bool packed = pack_frame(buffer);
     buffer->sync_end();
+    if (!packed)
+    {
+        std::lock_guard<std::mutex> lock(m_stats_mutex);
+        m_stats.bad_buffers++;
+        return AppStatus::INVALID_ARGUMENT;
+    }
     uint64_t bytes_sent = 0;
     const bool sent_ok = send_frame(buffer->isp_timestamp_ns, bytes_sent);
     const auto send_time = std::chrono::steady_clock::now() - send_start;

@@ -10,6 +10,9 @@ every field in network byte order. Merge only the caller-owned fields (flags,
 crc and the frame timestamp, in host byte order) into the transmitter metadata
 and fill the rest exactly as for DEFAULT_FRAME_METADATA, for both RoCEv2 and
 COE.
+
+Upstream-Status: Pending
+Signed-off-by: nivosco <nivosco@gmail.com>
 ---
  src/hololink/emulation/base_transmitter.hpp   |  5 +++++
  src/hololink/emulation/data_plane.hpp         |  4 ++++

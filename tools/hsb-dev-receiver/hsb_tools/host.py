@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 
 from . import protocol as hsb
-from .coe import COE_HEADER_LENGTH, QP_ENABLE_1722B, QP_LINE_SHIFT
+from .coe import CHANNEL_MASK, QP_ENABLE_1722B, QP_LINE_SHIFT, coe_payload_size_for_mtu
 
 CONTROL_TIMEOUT_S = 1.0
 CONTROL_RETRIES = 5
@@ -235,7 +235,7 @@ def configure_roce(
         The payload size per packet in bytes.
     """
     payload_size = hsb.payload_size_for_mtu(mtu)
-    page_size = hsb.roundup(frame_size, hsb.ALIGNMENT) + hsb.ALIGNMENT
+    page_size = hsb.roce_page_size(frame_size)
     mac_low, mac_high = mac_registers(host_mac)
 
     control.write(hsb.DP_HOST_UDP_PORT, 0)
@@ -296,7 +296,7 @@ def configure_coe(
     Returns:
         The payload size per packet in bytes.
     """
-    payload_size = (mtu - COE_HEADER_LENGTH) // hsb.ALIGNMENT * hsb.ALIGNMENT
+    payload_size = coe_payload_size_for_mtu(mtu)
     mac_low, mac_high = mac_registers(host_mac)
 
     control.write(hsb.DP_HOST_UDP_PORT, 0)
@@ -314,7 +314,7 @@ def configure_coe(
     qp = (
         QP_ENABLE_1722B
         | (coe_line_shift(bytes_per_line) << QP_LINE_SHIFT)
-        | (channel & 0x3F)
+        | (channel & CHANNEL_MASK)
     )
     control.write(hsb.DP_QP, qp)
     return payload_size

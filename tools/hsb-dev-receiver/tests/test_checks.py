@@ -70,6 +70,22 @@ def test_frame_number_gap_counts_lost_frames() -> None:
     assert not checker.report.passed
 
 
+def test_frame_number_going_back_is_a_sender_restart() -> None:
+    checker = StreamChecker(WIDTH, HEIGHT)
+
+    for number in (100, 101, 102):
+        checker.add(frame(number, counter=number))
+    for number in (0, 1):
+        checker.add(
+            frame(number, counter=number, timestamp_ns=PERIOD_NS * (103 + number))
+        )
+
+    assert checker.report.sender_restarts == 1
+    assert checker.report.frames_lost == 0
+    assert checker.report.counter_offset_changes == 0
+    assert not checker.report.passed
+
+
 def test_counter_jump_without_frame_number_jump_is_reported() -> None:
     checker = StreamChecker(WIDTH, HEIGHT)
 

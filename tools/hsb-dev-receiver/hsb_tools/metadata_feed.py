@@ -13,6 +13,7 @@ import bisect
 import queue
 import threading
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from .detections import Detection, DetectionFrame, MetadataDecodeError, decode_frame
@@ -23,7 +24,7 @@ JOIN_WINDOW_FRAMES = 240
 RECEIVE_TIMEOUT_MS = 200
 # Boxes are allowed to touch the frame edge with a little float slack.
 BBOX_TOLERANCE_PX = 1.0
-NANOSECONDS_PER_MILLISECOND = 1_000_000
+FRAME_NUMBER_MASK = 0xFFFFFFFF
 
 
 @dataclass
@@ -101,7 +102,8 @@ class MetadataReport:
         }
 
 
-def _iter_detections(detections: tuple[Detection, ...]):
+def _iter_detections(detections: tuple[Detection, ...]) -> Iterator[Detection]:
+    """Yields every detection and, depth first, the detections nested in it."""
     for detection in detections:
         yield detection
         yield from _iter_detections(detection.detections)
@@ -234,7 +236,7 @@ class MetadataJoiner:
         if 0 < index < len(received):
             before = self._frame_numbers[received[index - 1]]
             after = self._frame_numbers[received[index]]
-            if (after - before) & 0xFFFFFFFF == 1:
+            if (after - before) & FRAME_NUMBER_MASK == 1:
                 self.report.between_consecutive_frames += 1
                 self.report.record(
                     f"metadata {timestamp}: between consecutive frames "

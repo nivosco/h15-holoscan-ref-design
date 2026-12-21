@@ -7,15 +7,16 @@ Bridge LinuxCoeReceiverOp, converts it to RGB on the GPU, checks each frame (siz
 frame-number sequence, CRC), draws the detections the H15 publishes on ZMQ, and shows
 the result with Holoviz.
 
-    H15 --COE--> LinuxCoeReceiverOp --> H15FrameOp (NV12->RGB, checks, boxes) --> Holoviz
-    H15 --ZMQ--> detection thread -------^ (joined by ISP timestamp)
+    H15 --COE--> LinuxCoeReceiverOp --> H15FrameOp (NV12->RGB, checks) --> Holoviz
+    H15 --ZMQ--> subscriber thread ------^ (joined by ISP timestamp)
 
 When the stream stops (cable pulled, sender restarted) the receiver fails the run after
---stall-timeout-ms; the viewer then waits for the H15 to announce itself again and starts
-a new session. Ctrl+C or closing the window ends the viewer.
+--stall-timeout-ms; the viewer then waits for the H15 to announce itself again and
+starts a new session. Ctrl+C or closing the window ends the viewer.
 
-Needs HSB 3.0 (hololink, capture_metadata), Holoscan SDK 5, cupy and cuda-python;
-pyzmq for --detections. COE uses a raw socket, so run as root.
+Needs HSB 3.0 (hololink, capture_metadata), Holoscan SDK 5, cupy, cuda-python and the
+hsb_tools package from tools/hsb-dev-receiver; pyzmq for --detections. COE uses a raw
+socket, so run as root.
 """
 
 from __future__ import annotations
@@ -25,35 +26,30 @@ import enum
 import logging
 import signal
 import sys
-import threading
 import time
 from dataclasses import dataclass
 from datetime import timedelta
-from pathlib import Path
 from typing import Any
 
 import capture_metadata
 import cupy as cp
+import hololink as hl
 import holoscan as hs
 import holoscan_visualization  # noqa: F401 -- registers holoscan.visualization.HolovizOp
 from cuda.bindings import driver as cuda_driver
 
-import hololink as hl
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(
-    0, str(Path(__file__).resolve().parents[1] / "tools" / "hsb-dev-receiver")
-)
-
-from frame_overlay import (  # noqa: E402
+from frame_overlay import (
+    Box,
     DetectionCache,
     FrameChecker,
     boxes_from_detections,
     draw_boxes,
     isp_timestamp_ns,
-    nv12_frame_size,
     nv12_to_rgb,
 )
+from hsb_tools.detections import MetadataDecodeError, decode_frame
+from hsb_tools.metadata_feed import MetadataSubscriber
+from hsb_tools.patterns import nv12_frame_size
 
 DEFAULT_WIDTH = 1280
 DEFAULT_HEIGHT = 720
@@ -65,9 +61,11 @@ CUDA_DEVICE_ORDINAL = 0
 RGB_CHANNELS = 3
 QUEUE_DEPTH = 4
 DETECTION_MAX_AGE_NS = 100_000_000
-ZMQ_RECEIVE_TIMEOUT_MS = 500
 METADATA_PAIRING_WINDOW = timedelta(microseconds=500)
 RGB8 = hs.tensor.DLDataType(1, 8, 1)
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+logger = logging.getLogger(__name__)
 
 
 class SessionOutcome(enum.Enum):
@@ -79,53 +77,6 @@ class SessionOutcome(enum.Enum):
     STOPPED = "Ctrl+C"
 
 
-class DetectionSubscriber:
-    """Background ZMQ subscriber that fills a DetectionCache."""
-
-    def __init__(self, address: str, cache: DetectionCache) -> None:
-        """Connects to the sender's metadata publisher.
-
-        Args:
-            address: ZMQ endpoint, e.g. tcp://10.0.0.1:7000.
-            cache: Where decoded messages go.
-        """
-        import zmq
-        from hsb_tools.detections import decode_frame
-
-        self._decode = decode_frame
-        self._cache = cache
-        self._socket = zmq.Context.instance().socket(zmq.SUB)
-        self._socket.setsockopt(zmq.SUBSCRIBE, b"")
-        self._socket.setsockopt(zmq.RCVTIMEO, ZMQ_RECEIVE_TIMEOUT_MS)
-        self._socket.connect(address)
-        self._again = zmq.Again
-        self._running = True
-        self.messages = 0
-        self.decode_errors = 0
-        self._thread = threading.Thread(target=self._run, name="zmq", daemon=True)
-        self._thread.start()
-
-    def _run(self) -> None:
-        while self._running:
-            try:
-                message = self._socket.recv()
-            except self._again:
-                continue
-            try:
-                detection_frame = self._decode(message)
-            except Exception:
-                self.decode_errors += 1
-                continue
-            self.messages += 1
-            self._cache.add(detection_frame.isp_timestamp_ns, detection_frame)
-
-    def stop(self) -> None:
-        """Stops the thread and closes the socket."""
-        self._running = False
-        self._thread.join()
-        self._socket.close()
-
-
 @dataclass
 class ViewerState:
     """What H15FrameOp needs that is not a Holoscan parameter; lives across sessions."""
@@ -134,8 +85,9 @@ class ViewerState:
     height: int
     display: bool
     checker: FrameChecker
+    stream: Any = None
     cache: DetectionCache | None = None
-    subscriber: DetectionSubscriber | None = None
+    subscriber: MetadataSubscriber | None = None
 
 
 class H15FrameOp(hs.Operator):
@@ -152,6 +104,11 @@ class H15FrameOp(hs.Operator):
     output = hs.Output("output", hs.schema.Image)
 
     def setup(self, spec: Any) -> None:
+        """Declares the input queues and the RGB output tensor.
+
+        Args:
+            spec: The operator spec Holoscan passes in.
+        """
         state = self._state()
         spec.input(self.in_tensor, queue_depth=QUEUE_DEPTH)
         spec.input(self.in_metadata, queue_depth=QUEUE_DEPTH)
@@ -167,6 +124,11 @@ class H15FrameOp(hs.Operator):
         )
 
     def contract(self) -> Any:
+        """Runs compute once a frame and its metadata are aligned.
+
+        Returns:
+            The execution contract.
+        """
         return (
             hs.Contract()
             .trigger(
@@ -180,25 +142,49 @@ class H15FrameOp(hs.Operator):
         )
 
     def compute(self, context: Any) -> None:
+        """Checks one frame and, when it is complete, converts and draws it.
+
+        Args:
+            context: The Holoscan execution context (unused).
+        """
         tensor_sample = self.in_tensor.receive()
         metadata_sample = self.in_metadata.receive()
         if tensor_sample.is_missing or metadata_sample.is_missing:
             return
         state = self._state()
+        self._ingest_detections(state)
         metadata = metadata_sample.data
         complete = state.checker.observe(
             int(metadata.frame_number), int(tensor_sample.data.nbytes)
         )
         if complete:
-            with cp.cuda.Stream(non_blocking=True) as stream:
+            boxes = self._boxes_for(state, metadata)
+            with state.stream as stream:
                 try:
-                    self._process(state, tensor_sample, metadata, stream)
+                    self._process(state, tensor_sample, metadata, boxes, stream)
                 finally:
                     stream.synchronize()
         self._report(state)
 
+    def _ingest_detections(self, state: ViewerState) -> None:
+        if state.subscriber is None or state.cache is None:
+            return
+        for message in state.subscriber.drain():
+            try:
+                detection_frame = decode_frame(message)
+            except MetadataDecodeError:
+                state.checker.observe_detection_message(decoded=False)
+                continue
+            state.checker.observe_detection_message(decoded=True)
+            state.cache.add(detection_frame.isp_timestamp_ns, detection_frame)
+
     def _process(
-        self, state: ViewerState, tensor_sample: Any, metadata: Any, stream: Any
+        self,
+        state: ViewerState,
+        tensor_sample: Any,
+        metadata: Any,
+        boxes: list[Box],
+        stream: Any,
     ) -> None:
         frame_size = state.checker.frame_size
         capsule = tensor_sample.data.__dlpack__(
@@ -210,13 +196,13 @@ class H15FrameOp(hs.Operator):
             stream.synchronize()
             state.checker.check_crc(payload.tobytes(), int(metadata.crc))
         if state.display:
-            self._emit_rgb(state, frame, metadata, tensor_sample.metadata, stream)
+            self._emit_rgb(state, frame, boxes, tensor_sample.metadata, stream)
 
     def _emit_rgb(
         self,
         state: ViewerState,
         frame: Any,
-        metadata: Any,
+        boxes: list[Box],
         sample_metadata: Any,
         stream: Any,
     ) -> None:
@@ -240,10 +226,10 @@ class H15FrameOp(hs.Operator):
                 shape, dtype=cp.uint8, memptr=cp.cuda.MemoryPointer(memory, 0)
             )
             nv12_to_rgb(cp, frame, state.width, state.height, out=rgb)
-            draw_boxes(rgb, self._boxes_for(state, metadata))
+            draw_boxes(rgb, boxes)
             stream.synchronize()
 
-    def _boxes_for(self, state: ViewerState, metadata: Any) -> list:
+    def _boxes_for(self, state: ViewerState, metadata: Any) -> list[Box]:
         if state.cache is None:
             return []
         detection_frame, exact = state.cache.find(
@@ -256,8 +242,9 @@ class H15FrameOp(hs.Operator):
         return boxes
 
     def _report(self, state: ViewerState) -> None:
-        messages = state.subscriber.messages if state.subscriber else None
-        line = state.checker.report(time.monotonic(), messages)
+        line = state.checker.report(
+            time.monotonic(), with_detections=state.subscriber is not None
+        )
         if line:
             print(line, flush=True)
 
@@ -274,12 +261,27 @@ class DiscardImageOp(hs.Operator):
     input = hs.Input("input", hs.schema.Image)
 
     def setup(self, spec: Any) -> None:
+        """Declares a one-deep input queue.
+
+        Args:
+            spec: The operator spec Holoscan passes in.
+        """
         spec.input(self.input, queue_depth=1)
 
     def contract(self) -> Any:
+        """Runs compute for every rendered frame.
+
+        Returns:
+            The execution contract.
+        """
         return hs.Contract().trigger(hs.OnEach(self.input))
 
     def compute(self, context: Any) -> None:
+        """Takes one rendered frame and drops it.
+
+        Args:
+            context: The Holoscan execution context (unused).
+        """
         self.input.receive_data()
 
 
@@ -288,6 +290,7 @@ def _no_device_action() -> None:
 
 
 def _cuda_check(result: tuple) -> Any:
+    """Raises on a failed cuda-python driver call and returns its value(s)."""
     error = result[0]
     if error != cuda_driver.CUresult.CUDA_SUCCESS:
         _, description = cuda_driver.cuGetErrorString(error)
@@ -443,7 +446,7 @@ def run_session(
             and session.termination == hs.RunTermination.FAILED
         ):
             outcome = SessionOutcome.LOST
-            logging.warning("stream lost:\n%s", session.summary())
+            logger.warning("stream lost:\n%s", session.summary())
         return outcome
     finally:
         hololink.stop()
@@ -461,16 +464,21 @@ def receive(args: argparse.Namespace, cuda_context: Any, state: ViewerState) -> 
     while True:
         outcome = run_session(args, cuda_context, state, reset)
         if outcome is SessionOutcome.ABSENT:
-            logging.info("waiting for the H15 at %s", args.hololink)
+            logger.info("waiting for the H15 at %s", args.hololink)
             continue
         reset = False
         if outcome is not SessionOutcome.LOST or args.no_reconnect:
             return
         state.checker.totals.reconnects += 1
-        logging.info("reconnecting to the H15 at %s", args.hololink)
+        logger.info("reconnecting to the H15 at %s", args.hololink)
 
 
 def parse_args() -> argparse.Namespace:
+    """Parses the command line.
+
+    Returns:
+        Parsed arguments.
+    """
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "--coe-interface", required=True, help="host NIC wired to the H15"
@@ -509,11 +517,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--reset", action="store_true", help="reset the HSB device before streaming"
     )
-    parser.add_argument("--log-level", type=int, default=logging.INFO)
+    parser.add_argument(
+        "--log-level", type=str.upper, choices=LOG_LEVELS, default="INFO"
+    )
     return parser.parse_args()
 
 
 def main() -> int:
+    """Runs the viewer until the run ends.
+
+    Returns:
+        0 when frames arrived and none was short or failed the CRC.
+    """
     args = parse_args()
     logging.basicConfig(level=args.log_level)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -529,21 +544,22 @@ def main() -> int:
     )
     if args.detections:
         state.cache = DetectionCache()
-        state.subscriber = DetectionSubscriber(
-            f"tcp://{args.hololink}:{args.zmq_port}", state.cache
-        )
+        state.subscriber = MetadataSubscriber(f"tcp://{args.hololink}:{args.zmq_port}")
 
     _cuda_check(cuda_driver.cuInit(0))
     device = _cuda_check(cuda_driver.cuDeviceGet(CUDA_DEVICE_ORDINAL))
     cuda_context = _cuda_check(cuda_driver.cuDevicePrimaryCtxRetain(device))
     try:
-        cuda_driver.cuCtxSetCurrent(cuda_context)
+        _cuda_check(cuda_driver.cuCtxSetCurrent(cuda_context))
+        state.stream = cp.cuda.Stream(non_blocking=True)
         receive(args, cuda_context, state)
     except KeyboardInterrupt:
         pass
     finally:
         if state.subscriber is not None:
-            state.subscriber.stop()
+            state.subscriber.close()
+        # The stream must go before the context it was created in.
+        state.stream = None
         _cuda_check(cuda_driver.cuDevicePrimaryCtxRelease(device))
 
     totals = state.checker.totals

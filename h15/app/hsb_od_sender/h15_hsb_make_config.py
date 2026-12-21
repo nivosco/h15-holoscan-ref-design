@@ -21,15 +21,21 @@ import argparse
 import json
 import shutil
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 IMAGING_ROOT = Path("/etc/imaging/cfg")
 SOC_MACHINE_FILE = Path("/sys/devices/soc0/machine")
 I2C_DRIVERS = Path("/sys/bus/i2c/drivers")
 DEFAULT_OUTPUT_DIR = Path("/run/h15-hsb")
+# Only the sensor, ISP tuning, calibration and frontend settings of the base profile are
+# kept; its streams, encoders and frame rate are replaced below. Pick another stock
+# daylight profile with --base-profile.
 DEFAULT_BASE_PROFILE = "face_landmarks_daylight"
-# The design needs 60 fps, and it is validated only with the IMX678 running its 4K 60 fps mode.
+# The design needs 60 fps, and it is validated only with the IMX678 running its
+# 4K 60 fps mode.
 SUPPORTED_SENSOR = "imx678"
 HSB_STREAM_ID = "sink0"
 AI_STREAM_ID = "sink1"
@@ -64,13 +70,17 @@ class StreamSpec:
             The parsed stream specification.
 
         Raises:
-            ValueError: The text is not in ``WIDTHxHEIGHT@FPS`` form.
+            ValueError: The text is not in ``WIDTHxHEIGHT@FPS`` form, or a value is
+                zero.
         """
         size, _, fps = text.partition("@")
         width, _, height = size.partition("x")
         if not (width.isdigit() and height.isdigit() and fps.isdigit()):
             raise ValueError(f"expected WIDTHxHEIGHT@FPS, got {text!r}")
-        return cls(int(width), int(height), int(fps))
+        spec = cls(int(width), int(height), int(fps))
+        if min(spec.width, spec.height, spec.fps) <= 0:
+            raise ValueError(f"width, height and frame rate must be positive: {text!r}")
+        return spec
 
 
 def detect_soc(machine_file: Path = SOC_MACHINE_FILE) -> str:
@@ -148,7 +158,7 @@ def find_profile_dir(root: Path, soc: str, sensor: str, base_profile: str) -> Pa
     return matches[0]
 
 
-def _edit_json(path: Path, edit) -> None:
+def _edit_json(path: Path, edit: Callable[[Any], object]) -> None:
     data = json.loads(path.read_text())
     edit(data)
     path.write_text(json.dumps(data, indent=2) + "\n")
@@ -164,7 +174,13 @@ def limit_auto_exposure(iq_settings: dict, fps: int) -> None:
     Args:
         iq_settings: Parsed ``iq_settings.json``; edited in place.
         fps: Sensor frame rate.
+
+    Raises:
+        ValueError: ``fps`` is not positive.
+        KeyError: ``iq_settings`` has no adaptive auto exposure settings.
     """
+    if fps <= 0:
+        raise ValueError(f"frame rate must be positive, got {fps}")
     auto_exposure = iq_settings["automatic_algorithms"]["AdaptiveAe"]
     max_shutter_s = MAX_SHUTTER_FRACTION / fps
     for table in ("priority", "priorityHdr"):
@@ -192,6 +208,11 @@ def build_config(
 
     Returns:
         Path of the generated top-level media library configuration.
+
+    Raises:
+        OSError: A file cannot be read or written.
+        KeyError: A stock configuration file lacks an expected setting.
+        ValueError: A stock configuration file is not valid JSON.
     """
     profile_out = output_dir / "profile"
     if profile_out.exists():
@@ -277,12 +298,20 @@ def main() -> int:
         sensor = detect_sensor()
         check_sensor(sensor)
         profile_dir = find_profile_dir(IMAGING_ROOT, soc, sensor, args.base_profile)
-    except (OSError, RuntimeError) as error:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        ai = StreamSpec(AI_WIDTH, AI_HEIGHT, args.hsb_stream.fps)
+        config_path = build_config(
+            profile_dir, args.output_dir, soc, args.hsb_stream, ai
+        )
+    except KeyError as error:
+        print(
+            f"h15-hsb-make-config: stock configuration lacks setting {error}",
+            file=sys.stderr,
+        )
+        return 1
+    except (OSError, RuntimeError, ValueError) as error:
         print(f"h15-hsb-make-config: {error}", file=sys.stderr)
         return 1
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    ai = StreamSpec(AI_WIDTH, AI_HEIGHT, args.hsb_stream.fps)
-    config_path = build_config(profile_dir, args.output_dir, soc, args.hsb_stream, ai)
     print(config_path)
     return 0
 

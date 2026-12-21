@@ -12,8 +12,10 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
+#include <system_error>
 
 static constexpr auto MEASUREMENT_WINDOW = std::chrono::seconds(5);
 // A rate within this share of the target counts as on target.
@@ -22,7 +24,10 @@ static constexpr double FRAME_RATE_TOLERANCE = 0.01;
 static constexpr double FRAME_LENGTH_HEADROOM = 0.99;
 static constexpr int MAX_ATTEMPTS = 3;
 static constexpr const char *DEVICE_DIRECTORY = "/dev";
+static constexpr const char *VIDEO4LINUX_CLASS_DIRECTORY = "/sys/class/video4linux";
 static constexpr const char *SUBDEVICE_PREFIX = "v4l-subdev";
+// The exposure-to-frame-length model below is the IMX678 driver's.
+static constexpr const char *SENSOR_NAME = "imx678";
 
 namespace
 {
@@ -87,9 +92,34 @@ std::optional<SensorTiming> read_sensor_timing(int descriptor)
     return SensorTiming{*exposure, *vertical_blanking, vertical_blanking_range.minimum};
 }
 
+// Finds the sensor's V4L2 subdevice node by the subdevice name, for example "imx678 0-001a".
+std::optional<std::filesystem::path> find_sensor_subdevice()
+{
+    std::error_code error;
+    std::filesystem::directory_iterator entry(VIDEO4LINUX_CLASS_DIRECTORY, error);
+    const std::filesystem::directory_iterator end{};
+    for (; !error && entry != end; entry.increment(error))
+    {
+        const std::string device_name = entry->path().filename().string();
+        if (!device_name.starts_with(SUBDEVICE_PREFIX))
+        {
+            continue;
+        }
+        std::ifstream name_file(entry->path() / "name");
+        std::string subdevice_name;
+        if (std::getline(name_file, subdevice_name) && subdevice_name.find(SENSOR_NAME) != std::string::npos)
+        {
+            return std::filesystem::path(DEVICE_DIRECTORY) / device_name;
+        }
+    }
+    return std::nullopt;
+}
+
 // Returns the exposure, in lines, that lets the frame shrink to the target frame period.
 int32_t exposure_for_target_rate(const SensorTiming &timing, double measured_fps, uint32_t target_fps)
 {
+    // The IMX678 driver sets the frame length (VMAX) to exposure + VBLANK, unlike the usual V4L2
+    // model of active height + VBLANK, so the exposure bounds the frame length here.
     const double frame_lines = timing.exposure_lines + timing.vertical_blanking_lines;
     const double target_frame_lines = frame_lines * measured_fps / target_fps * FRAME_LENGTH_HEADROOM;
     const auto exposure = static_cast<int32_t>(std::floor(target_frame_lines)) - timing.minimum_vertical_blanking_lines;
@@ -151,36 +181,33 @@ void SensorFrameRateGuard::check_window()
 
 bool SensorFrameRateGuard::shorten_sensor_frame(double measured_fps)
 {
-    for (const auto &entry : std::filesystem::directory_iterator(DEVICE_DIRECTORY))
+    const auto subdevice_path = find_sensor_subdevice();
+    if (!subdevice_path.has_value())
     {
-        const std::string device_name = entry.path().filename().string();
-        if (!device_name.starts_with(SUBDEVICE_PREFIX))
-        {
-            continue;
-        }
-        FileDescriptor device(open(entry.path().c_str(), O_RDWR));
-        if (device.get() < 0)
-        {
-            continue;
-        }
-        const auto timing = read_sensor_timing(device.get());
-        if (!timing.has_value())
-        {
-            continue;
-        }
-
-        v4l2_control exposure = {};
-        exposure.id = V4L2_CID_EXPOSURE;
-        exposure.value = exposure_for_target_rate(*timing, measured_fps, m_target_fps);
-        if (exposure.value <= 0 || ioctl(device.get(), VIDIOC_S_CTRL, &exposure) != 0)
-        {
-            return false;
-        }
-        std::printf("sensor frame rate guard: camera runs at %.1f fps instead of %u; set %s exposure from %d to "
-                    "%d lines\n",
-                    measured_fps, m_target_fps, entry.path().c_str(), timing->exposure_lines, exposure.value);
-        std::fflush(stdout);
-        return true;
+        std::printf("sensor frame rate guard: no %s V4L2 subdevice found\n", SENSOR_NAME);
+        return false;
     }
-    return false;
+    FileDescriptor device(open(subdevice_path->c_str(), O_RDWR));
+    if (device.get() < 0)
+    {
+        return false;
+    }
+    const auto timing = read_sensor_timing(device.get());
+    if (!timing.has_value())
+    {
+        return false;
+    }
+
+    v4l2_control exposure = {};
+    exposure.id = V4L2_CID_EXPOSURE;
+    exposure.value = exposure_for_target_rate(*timing, measured_fps, m_target_fps);
+    if (exposure.value <= 0 || ioctl(device.get(), VIDIOC_S_CTRL, &exposure) != 0)
+    {
+        return false;
+    }
+    std::printf("sensor frame rate guard: camera runs at %.1f fps instead of %u; set %s exposure from %d to "
+                "%d lines\n",
+                measured_fps, m_target_fps, subdevice_path->c_str(), timing->exposure_lines, exposure.value);
+    std::fflush(stdout);
+    return true;
 }

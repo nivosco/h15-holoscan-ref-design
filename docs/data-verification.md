@@ -55,7 +55,7 @@ the content check above.
 ## Running
 
 ```bash
-# One-time on the PC: python3 -m pip install numpy opencv-python pytest
+# One-time on the PC: python3 -m pip install -e "tools/hsb-dev-receiver[display,detections,test]"
 scripts/run_data_tests.sh -b 10.0.0.1            # full matrix, results in data-test-results/
 ```
 
@@ -69,13 +69,22 @@ scripts/run_data_tests.sh -b 10.0.0.1            # full matrix, results in data-
 Captures are taken on the board with `tcpdump` at 10 fps so the capture itself does not drop
 packets (`tcpdump_*.log` reports kernel drops).
 
+In COE mode `hsb_dev_receiver.py` only configures and holds the stream. Verify COE offline: capture on the board while the receiver
+holds the stream, then run `hsb_pcap_check.py --transport coe` on the capture. The
+verification options (`--show`, `--save-dir`, `--report`, `--check-crc` and others) are
+rejected in COE mode.
+
+Besides the per-packet and per-frame issues, the summaries report `partial_frames_dropped`
+(a frame cut short by a new frame start, counted as lost) and `sender_restarts` (the frame
+number went backwards).
+
 Individual tools:
 
 ```bash
 cd tools/hsb-dev-receiver
 python3 hsb_dev_receiver.py --show                         # live view with OK/FAILED overlay
 python3 hsb_dev_receiver.py --seconds 30 --report r.json --save-dir frames --allow-loss
-python3 hsb_dev_receiver.py --transport coe --host-mac aa:bb:cc:dd:ee:ff --seconds 30
+python3 hsb_dev_receiver.py --transport coe --host-mac aa:bb:cc:dd:ee:ff --seconds 30  # holds the stream only
 python3 hsb_pcap_check.py capture.pcap --transport coe --save-dir frames
 python3 -m pytest                                          # unit tests, no hardware needed
 ```
