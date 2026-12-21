@@ -11,6 +11,7 @@
 
 #include <fstream>
 #include <optional>
+#include <sstream>
 #include <string>
 
 namespace h15_hsb
@@ -53,17 +54,34 @@ inline std::optional<std::string> get_interface_ipv4(const std::string &interfac
  */
 inline double process_cpu_seconds()
 {
+    // utime and stime are fields 14 and 15 of /proc/self/stat. Field 2, the command name, is in
+    // parentheses and may contain spaces, so fields are counted from the last ')', which ends field 2.
+    static constexpr int FIRST_FIELD_AFTER_COMMAND = 3;
+    static constexpr int UTIME_FIELD = 14;
     static const double clock_ticks_per_second = static_cast<double>(sysconf(_SC_CLK_TCK));
+
     std::ifstream stat_file("/proc/self/stat");
-    std::string field;
-    // utime and stime are fields 14 and 15 of /proc/self/stat
-    static constexpr int UTIME_FIELD_INDEX = 14;
-    unsigned long long user_ticks = 0;
-    unsigned long long system_ticks = 0;
-    for (int field_index = 1; field_index < UTIME_FIELD_INDEX && stat_file >> field; field_index++)
+    std::string stat_line;
+    if (!std::getline(stat_file, stat_line))
+    {
+        return 0.0;
+    }
+    const size_t command_end = stat_line.rfind(')');
+    if (command_end == std::string::npos)
+    {
+        return 0.0;
+    }
+    std::istringstream fields(stat_line.substr(command_end + 1));
+    std::string skipped_field;
+    for (int field = FIRST_FIELD_AFTER_COMMAND; field < UTIME_FIELD && fields >> skipped_field; field++)
     {
     }
-    stat_file >> user_ticks >> system_ticks;
+    unsigned long long user_ticks = 0;
+    unsigned long long system_ticks = 0;
+    if (!(fields >> user_ticks >> system_ticks))
+    {
+        return 0.0;
+    }
     return static_cast<double>(user_ticks + system_ticks) / clock_ticks_per_second;
 }
 

@@ -9,11 +9,14 @@
 
 #include "hololink/emulation/base_transmitter.hpp"
 
-#include <arm_acle.h>
-#include <sys/auxv.h>
 #include <zlib.h>
 
+#if defined(__aarch64__) && defined(__linux__)
+#include <arm_acle.h>
 #include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -25,6 +28,7 @@ static constexpr uint64_t NANOSECONDS_PER_SECOND = 1000000000ULL;
 static constexpr unsigned UPPER_WORD_SHIFT = 32;
 static constexpr uint32_t JAMCRC_XOR = 0xFFFFFFFFU;
 
+#if defined(__aarch64__) && defined(__linux__)
 __attribute__((target("+crc"))) inline uint32_t crc32_armv8(uint32_t crc, const uint8_t *data, size_t length)
 {
     crc = ~crc;
@@ -48,6 +52,7 @@ inline bool cpu_has_crc32()
     static const bool has_crc32 = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
     return has_crc32;
 }
+#endif
 
 /**
  * @brief Continues a CRC-32 over the next part of a frame; start from 0.
@@ -56,10 +61,12 @@ inline bool cpu_has_crc32()
  */
 inline uint32_t frame_crc32(uint32_t crc, const uint8_t *data, size_t length)
 {
+#if defined(__aarch64__) && defined(__linux__)
     if (cpu_has_crc32())
     {
         return crc32_armv8(crc, data, length);
     }
+#endif
     return static_cast<uint32_t>(crc32_z(crc, data, length));
 }
 

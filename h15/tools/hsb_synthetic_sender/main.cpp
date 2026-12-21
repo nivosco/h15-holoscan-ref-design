@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
+//
+// HSB synthetic sender: sends NV12 test patterns (PRBS, gradient or color bars) over Holoscan Sensor
+// Bridge at a fixed frame rate, so the data path can be verified byte-for-byte without a camera.
 
 #include "hololink/emulation/coe_data_plane.hpp"
 #include "hololink/emulation/hsb_emulator.hpp"
@@ -14,7 +17,10 @@
 #include <netinet/in.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -22,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -34,25 +41,25 @@ using steady_clock = std::chrono::steady_clock;
 namespace
 {
 
-static constexpr uint32_t DEFAULT_WIDTH = 1280;
-static constexpr uint32_t DEFAULT_HEIGHT = 720;
-static constexpr uint32_t DEFAULT_FPS = 60;
-static constexpr const char *DEFAULT_INTERFACE = "eth0";
-static constexpr uint8_t DATA_PLANE_ID = 0;
-static constexpr uint8_t SENSOR_ID = 0;
-static constexpr uint16_t PATTERN_FRAME_COUNT = 4;
-static constexpr uint8_t UV_NEUTRAL = 128;
-static constexpr uint32_t PATTERN_STEP_PIXELS = 8;
+constexpr uint32_t DEFAULT_WIDTH = 1280;
+constexpr uint32_t DEFAULT_HEIGHT = 720;
+constexpr uint32_t DEFAULT_FPS = 60;
+constexpr const char *DEFAULT_INTERFACE = "eth0";
+constexpr uint8_t DATA_PLANE_ID = 0;
+constexpr uint8_t SENSOR_ID = 0;
+constexpr uint16_t PATTERN_FRAME_COUNT = 4;
+constexpr uint8_t UV_NEUTRAL = 128;
+constexpr uint32_t PATTERN_STEP_PIXELS = 8;
 
 // Test-pattern header in the first luma bytes of every frame (big-endian). Keep in sync with
 // tools/hsb-dev-receiver/hsb_tools/patterns.py.
-static constexpr uint32_t PATTERN_HEADER_MAGIC = 0x48534254; // "HSBT"
-static constexpr uint8_t PATTERN_HEADER_VERSION = 1;
-static constexpr size_t PATTERN_HEADER_SIZE = 16;
-static constexpr size_t BAR_COUNT = 8;
-static constexpr uint64_t SPLITMIX_GOLDEN = 0x9E3779B97F4A7C15ULL;
-static constexpr uint64_t SPLITMIX_MULTIPLIER_1 = 0xBF58476D1CE4E5B9ULL;
-static constexpr uint64_t SPLITMIX_MULTIPLIER_2 = 0x94D049BB133111EBULL;
+constexpr uint32_t PATTERN_HEADER_MAGIC = 0x48534254; // "HSBT"
+constexpr uint8_t PATTERN_HEADER_VERSION = 1;
+constexpr size_t PATTERN_HEADER_SIZE = 16;
+constexpr size_t BAR_COUNT = 8;
+constexpr uint64_t SPLITMIX_GOLDEN = 0x9E3779B97F4A7C15ULL;
+constexpr uint64_t SPLITMIX_MULTIPLIER_1 = 0xBF58476D1CE4E5B9ULL;
+constexpr uint64_t SPLITMIX_MULTIPLIER_2 = 0x94D049BB133111EBULL;
 
 struct YuvColor
 {
@@ -62,7 +69,7 @@ struct YuvColor
 };
 
 // BT.601 limited-range 100% bars: white, yellow, cyan, green, magenta, red, blue, black.
-static constexpr YuvColor BAR_COLORS[BAR_COUNT] = {
+constexpr YuvColor BAR_COLORS[BAR_COUNT] = {
     {235, 128, 128}, {210, 16, 146}, {170, 166, 16}, {145, 54, 34},
     {106, 202, 222}, {81, 90, 240},  {41, 240, 110}, {16, 128, 128},
 };
@@ -73,9 +80,10 @@ enum class PatternType : uint8_t
     PRBS = 2,
     BARS = 3,
 };
-static constexpr double BITS_PER_BYTE = 8.0;
-static constexpr double MEGA = 1e6;
-static constexpr uint64_t NANOSECONDS_PER_SECOND = 1'000'000'000ULL;
+constexpr double BITS_PER_BYTE = 8.0;
+constexpr double MEGA = 1e6;
+constexpr double PERCENT = 100.0;
+constexpr int DECIMAL_BASE = 10;
 
 enum class Transport
 {
@@ -152,6 +160,48 @@ std::optional<PatternType> parse_pattern(const std::string &name)
     return std::nullopt;
 }
 
+// Parses a decimal number no larger than max_value; rejects signs, spaces and trailing text.
+std::optional<uint64_t> parse_unsigned(const char *text, uint64_t max_value)
+{
+    if (text == nullptr || !std::isdigit(static_cast<unsigned char>(text[0])))
+    {
+        return std::nullopt;
+    }
+    errno = 0;
+    char *end = nullptr;
+    const unsigned long long value = std::strtoull(text, &end, DECIMAL_BASE);
+    if (errno != 0 || *end != '\0' || value > max_value)
+    {
+        return std::nullopt;
+    }
+    return value;
+}
+
+bool parse_option_value(const char *option_name, const char *text, uint32_t &value)
+{
+    const auto parsed = parse_unsigned(text, std::numeric_limits<uint32_t>::max());
+    if (!parsed.has_value())
+    {
+        std::fprintf(stderr, "invalid %s: %s (expected 0..%u)\n", option_name, text,
+                     std::numeric_limits<uint32_t>::max());
+        return false;
+    }
+    value = static_cast<uint32_t>(*parsed);
+    return true;
+}
+
+bool parse_option_value(const char *option_name, const char *text, uint64_t &value)
+{
+    const auto parsed = parse_unsigned(text, std::numeric_limits<uint64_t>::max());
+    if (!parsed.has_value())
+    {
+        std::fprintf(stderr, "invalid %s: %s (expected a non-negative number)\n", option_name, text);
+        return false;
+    }
+    value = *parsed;
+    return true;
+}
+
 std::optional<SenderConfig> parse_arguments(int argc, char **argv)
 {
     static const option long_options[] = {
@@ -192,16 +242,28 @@ std::optional<SenderConfig> parse_arguments(int argc, char **argv)
             config.source_ip = optarg;
             break;
         case 'W':
-            config.width = std::stoul(optarg);
+            if (!parse_option_value("width", optarg, config.width))
+            {
+                return std::nullopt;
+            }
             break;
         case 'H':
-            config.height = std::stoul(optarg);
+            if (!parse_option_value("height", optarg, config.height))
+            {
+                return std::nullopt;
+            }
             break;
         case 'f':
-            config.fps = std::stoul(optarg);
+            if (!parse_option_value("fps", optarg, config.fps))
+            {
+                return std::nullopt;
+            }
             break;
         case 'n':
-            config.frame_limit = std::stoull(optarg);
+            if (!parse_option_value("frame count", optarg, config.frame_limit))
+            {
+                return std::nullopt;
+            }
             break;
         case 'd':
             config.dump_path = optarg;
@@ -378,7 +440,7 @@ void print_interval(const IntervalStats &stats, std::chrono::duration<double> el
                 std::chrono::duration<double, std::micro>(stats.send_time_max).count(),
                 static_cast<unsigned long long>(stats.late_frames),
                 static_cast<unsigned long long>(stats.frames_not_sent),
-                static_cast<unsigned long long>(stats.send_errors), 100.0 * cpu_seconds / seconds);
+                static_cast<unsigned long long>(stats.send_errors), PERCENT * cpu_seconds / seconds);
     std::fflush(stdout);
 }
 
@@ -407,7 +469,7 @@ int run_sender(const SenderConfig &config)
 
     hsb.start();
 
-    const auto frame_interval = std::chrono::nanoseconds(NANOSECONDS_PER_SECOND / config.fps);
+    const auto frame_interval = std::chrono::nanoseconds(h15_hsb::NANOSECONDS_PER_SECOND / config.fps);
     auto next_deadline = steady_clock::now();
     auto interval_start = next_deadline;
     double interval_cpu_start = h15_hsb::process_cpu_seconds();

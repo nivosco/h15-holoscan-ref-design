@@ -10,35 +10,35 @@
 #include "sensor_frame_rate_guard.hpp"
 
 #include "hailo_analytics/analytics/ai_models_config.hpp"
-#include "hailo_postprocess_tools/labels/hailo_yolov8n.hpp"
 #include "hailo_analytics/analytics/analytic_metadata_zmq_sender.hpp"
 #include "hailo_analytics/analytics/tiling.hpp"
 #include "hailo_analytics/analytics/vision.hpp"
 #include "hailo_analytics/pipeline/core/pipeline.hpp"
 #include "hailo_analytics/pipeline/core/pipeline_builder.hpp"
 #include "hailo_analytics/utils/platform_utils.hpp"
+#include "hailo_postprocess_tools/labels/hailo_yolov8n.hpp"
 #include "media_library/media_library.hpp"
-#include "media_library/signal_utils.hpp"
 
 #include <cxxopts/cxxopts.hpp>
+
+#include <signal.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using hailo_analytics::pipeline::AppStatus;
 using hailo_analytics::pipeline::PipelinePtr;
 
-static constexpr const char *APP_NAME = "h15_hsb_sender";
+static constexpr const char *APP_NAME = "h15-hsb-sender";
 static constexpr const char *VISION_PIPELINE = "vision_pipeline";
 static constexpr const char *TILING_PIPELINE = "tiling_detection_pipeline";
 static constexpr const char *METADATA_PIPELINE = "analytic_metadata_sender_pipeline";
@@ -60,6 +60,10 @@ static constexpr double BITS_PER_BYTE = 8.0;
 static constexpr double MEGA = 1e6;
 static constexpr double PERCENT = 100.0;
 static constexpr auto STATS_INTERVAL = std::chrono::seconds(1);
+static constexpr auto STOP_POLL_INTERVAL = std::chrono::milliseconds(100);
+static constexpr int STOP_SIGNALS[] = {SIGINT, SIGTERM};
+// NV12 chroma has half the luma rows, so the frame height must be a multiple of this.
+static constexpr uint32_t NV12_HEIGHT_ALIGNMENT = 2;
 // A single frame normally sends in about 15 ms. A send blocked this long means the network stack
 // holds the socket's buffers and will not release them, so only a fresh process recovers.
 static constexpr auto SEND_STALL_TIMEOUT = std::chrono::seconds(5);
@@ -80,9 +84,36 @@ struct AppOptions
     int send_priority = 0;
 };
 
-static std::mutex g_stop_mutex;
-static std::condition_variable g_stop_cv;
+// Written from the signal handler, so it must be lock-free to be async-signal-safe.
 static std::atomic<bool> g_stop_requested = false;
+static_assert(std::atomic<bool>::is_always_lock_free);
+
+// A second signal of the same kind terminates the process, in case the shutdown hangs.
+static void request_stop(int signal_number)
+{
+    g_stop_requested.store(true);
+    struct sigaction default_action = {};
+    default_action.sa_handler = SIG_DFL;
+    sigemptyset(&default_action.sa_mask);
+    sigaction(signal_number, &default_action, nullptr);
+}
+
+static bool install_stop_handler()
+{
+    struct sigaction action = {};
+    action.sa_handler = request_stop;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    for (const int signal_number : STOP_SIGNALS)
+    {
+        if (sigaction(signal_number, &action, nullptr) != 0)
+        {
+            std::perror("sigaction");
+            return false;
+        }
+    }
+    return true;
+}
 
 static std::optional<AppOptions> parse_options(int argc, char **argv)
 {
@@ -242,20 +273,22 @@ static void print_stats(const HsbSinkStats &stats, std::chrono::duration<double>
         stats.frames_sent ? std::chrono::duration<double, std::micro>(stats.send_time_total).count() / stats.frames_sent
                           : 0.0;
     std::printf("fps=%.1f  Mbit/s=%.1f  send_avg_us=%.0f  send_max_us=%.0f  skipped=%llu  not_sent=%llu  "
-                "errors=%llu  bad_buffers=%llu  cpu=%.0f%%\n",
+                "errors=%llu  backoff_drops=%llu  bad_buffers=%llu  cpu=%.0f%%\n",
                 stats.frames_sent / seconds, stats.bytes_sent * BITS_PER_BYTE / MEGA / seconds, average_us,
                 std::chrono::duration<double, std::micro>(stats.send_time_max).count(),
                 static_cast<unsigned long long>(stats.frames_skipped),
                 static_cast<unsigned long long>(stats.frames_not_sent),
-                static_cast<unsigned long long>(stats.send_errors), static_cast<unsigned long long>(stats.bad_buffers),
-                PERCENT * cpu_seconds / seconds);
+                static_cast<unsigned long long>(stats.send_errors),
+                static_cast<unsigned long long>(stats.frames_dropped_in_backoff),
+                static_cast<unsigned long long>(stats.bad_buffers), PERCENT * cpu_seconds / seconds);
     std::fflush(stdout);
 }
 
 // Frames the sensor produced, including those dropped before or during sending.
 static uint64_t count_sensor_frames(const HsbSinkStats &stats)
 {
-    return stats.frames_sent + stats.frames_not_sent + stats.send_errors + stats.frames_skipped + stats.bad_buffers;
+    return stats.frames_sent + stats.frames_not_sent + stats.send_errors + stats.frames_dropped_in_backoff +
+           stats.frames_skipped + stats.bad_buffers;
 }
 
 // The send thread cannot be stopped while it is blocked in the kernel, so the process exits
@@ -277,8 +310,7 @@ static void exit_if_send_stalled(const HsbSinkStage &hsb_stage)
 // count of that interval does not reflect the camera rate.
 static bool send_was_blocked(const HsbSinkStats &stats, const HsbSinkStage &hsb_stage)
 {
-    return stats.send_time_max >= BLOCKED_SEND_THRESHOLD ||
-           hsb_stage.current_send_duration() >= BLOCKED_SEND_THRESHOLD;
+    return stats.send_time_max >= BLOCKED_SEND_THRESHOLD || hsb_stage.current_send_duration() >= BLOCKED_SEND_THRESHOLD;
 }
 
 static void update_frame_rate_guard(SensorFrameRateGuard &frame_rate_guard, const HsbSinkStats &stats,
@@ -292,15 +324,29 @@ static void update_frame_rate_guard(SensorFrameRateGuard &frame_rate_guard, cons
     frame_rate_guard.update(count_sensor_frames(stats), elapsed);
 }
 
+// Returns false if a stop was requested before the deadline.
+static bool sleep_until_unless_stopped(std::chrono::steady_clock::time_point deadline)
+{
+    while (!g_stop_requested.load())
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+        {
+            return true;
+        }
+        const std::chrono::steady_clock::duration remaining = deadline - now;
+        std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(remaining, STOP_POLL_INTERVAL));
+    }
+    return false;
+}
+
 static void wait_for_stop(const AppOptions &options, HsbSinkStage &hsb_stage, SensorFrameRateGuard &frame_rate_guard)
 {
     const auto start = std::chrono::steady_clock::now();
     auto interval_start = start;
     double interval_cpu_start = h15_hsb::process_cpu_seconds();
-    std::unique_lock<std::mutex> lock(g_stop_mutex);
-    while (!g_stop_requested)
+    while (sleep_until_unless_stopped(interval_start + STATS_INTERVAL))
     {
-        g_stop_cv.wait_for(lock, STATS_INTERVAL, [] { return g_stop_requested.load(); });
         const auto now = std::chrono::steady_clock::now();
         const HsbSinkStats stats = hsb_stage.take_stats();
         const double cpu_now = h15_hsb::process_cpu_seconds();
@@ -319,61 +365,91 @@ static void wait_for_stop(const AppOptions &options, HsbSinkStage &hsb_stage, Se
     }
 }
 
+static bool is_valid_hsb_stream(const frontend_output_stream_t &stream)
+{
+    return stream.width > 0 && stream.height > 0 && stream.height % NV12_HEIGHT_ALIGNMENT == 0 && stream.target_fps > 0;
+}
+
+static int stop_and_shutdown(const PipelinePtr &pipeline, const MediaLibraryInterfacePtr &media_library, int exit_code)
+{
+    if (pipeline->stop() != AppStatus::SUCCESS)
+    {
+        std::cerr << "Failed to stop the pipeline cleanly" << std::endl;
+        exit_code = EXIT_FAILURE;
+    }
+    media_library->shutdown();
+    return exit_code;
+}
+
 int main(int argc, char **argv)
 {
     auto options = parse_options(argc, argv);
     if (!options.has_value())
     {
-        return 1;
+        return EXIT_FAILURE;
     }
 
-    signal_utils::SignalHandler signal_handler(false);
-    signal_handler.register_signal_handler([](int /*signal*/) {
-        g_stop_requested = true;
-        g_stop_cv.notify_all();
-    });
+    if (!install_stop_handler())
+    {
+        return EXIT_FAILURE;
+    }
 
     auto media_library_expected = MediaLibrary::create();
     if (!media_library_expected.has_value())
     {
         std::cerr << "Failed to create the media library" << std::endl;
-        return 1;
+        return EXIT_FAILURE;
     }
     MediaLibraryInterfacePtr media_library = media_library_expected.value();
     if (media_library->initialize(options->config_path) != media_library_return::MEDIA_LIBRARY_SUCCESS)
     {
         std::cerr << "Failed to initialize the media library from " << options->config_path << std::endl;
-        return 1;
+        return EXIT_FAILURE;
     }
 
     auto output_streams = media_library->get_frontend_output_streams();
     if (!output_streams.has_value())
     {
         std::cerr << "Failed to read the frontend output streams" << std::endl;
-        return 1;
+        return EXIT_FAILURE;
     }
     auto hsb_stream = find_stream(output_streams.value(), options->hsb_stream);
     if (!hsb_stream.has_value() || !find_stream(output_streams.value(), options->ai_stream).has_value())
     {
         std::cerr << "Frontend streams '" << options->hsb_stream << "' and '" << options->ai_stream
                   << "' must both exist in " << options->config_path << std::endl;
-        return 1;
+        return EXIT_FAILURE;
+    }
+    if (!is_valid_hsb_stream(*hsb_stream))
+    {
+        std::cerr << "Frontend stream '" << options->hsb_stream << "' is " << hsb_stream->width << "x"
+                  << hsb_stream->height << " @ " << hsb_stream->target_fps
+                  << " fps; it needs a non-zero size with an even height and a non-zero frame rate" << std::endl;
+        return EXIT_FAILURE;
     }
 
     std::shared_ptr<HsbSinkStage> hsb_stage;
     PipelinePtr pipeline = build_pipeline(media_library, *options, output_streams.value(), *hsb_stream, hsb_stage);
     if (!pipeline)
     {
-        return 1;
+        return EXIT_FAILURE;
     }
 
     std::printf("%s: %ux%u NV12 @ %u fps over %s from %s, detections on ZMQ port %s\n", APP_NAME, hsb_stream->width,
                 hsb_stream->height, hsb_stream->target_fps, options->transport == HsbTransport::COE ? "COE" : "RoCEv2",
                 options->interface_name.c_str(), options->zmq_port.c_str());
     SensorFrameRateGuard frame_rate_guard(hsb_stream->target_fps);
-    pipeline->start();
+    if (pipeline->start() != AppStatus::SUCCESS)
+    {
+        std::cerr << "Failed to start the pipeline" << std::endl;
+        return stop_and_shutdown(pipeline, media_library, EXIT_FAILURE);
+    }
+    // With gyro stabilization enabled, the media library replaces the SIGINT and SIGTERM handlers when it
+    // configures the frontend, so the stop handler is installed again once the pipeline runs.
+    if (!install_stop_handler())
+    {
+        return stop_and_shutdown(pipeline, media_library, EXIT_FAILURE);
+    }
     wait_for_stop(*options, *hsb_stage, frame_rate_guard);
-    pipeline->stop();
-    media_library->shutdown();
-    return 0;
+    return stop_and_shutdown(pipeline, media_library, EXIT_SUCCESS);
 }

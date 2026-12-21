@@ -86,6 +86,19 @@ def test_stream_spec_rejects_bad_text() -> None:
         make_config.StreamSpec.parse("1280x720")
 
 
+@pytest.mark.parametrize("text", ["1280x720@0", "0x720@60", "1280x0@60", "0x0@0"])
+def test_stream_spec_rejects_zero_values(text: str) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        make_config.StreamSpec.parse(text)
+
+
+def test_limit_auto_exposure_rejects_a_zero_frame_rate() -> None:
+    iq_settings = {"automatic_algorithms": {"AdaptiveAe": auto_exposure()}}
+
+    with pytest.raises(ValueError, match="positive"):
+        make_config.limit_auto_exposure(iq_settings, 0)
+
+
 @pytest.mark.parametrize(
     ("machine", "soc"),
     [
