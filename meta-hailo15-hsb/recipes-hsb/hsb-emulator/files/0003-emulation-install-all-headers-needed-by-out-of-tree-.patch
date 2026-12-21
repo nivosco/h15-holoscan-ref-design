@@ -7,6 +7,9 @@ Subject: [PATCH 3/5] emulation: install all headers needed by out-of-tree
 linux_data_plane.hpp includes rocev2_data_plane.hpp and hsb_emulator.hpp
 includes address_map.hpp; neither was installed. Installed headers also
 include ../core/serializer.hpp, so install it under hololink/core.
+
+Upstream-Status: Pending
+Signed-off-by: nivosco <nivosco@gmail.com>
 ---
  src/hololink/emulation/CMakeLists.txt | 7 +++++++
  1 file changed, 7 insertions(+)

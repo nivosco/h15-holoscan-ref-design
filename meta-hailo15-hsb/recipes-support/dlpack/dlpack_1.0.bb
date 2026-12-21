@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
+
 SUMMARY = "DLPack: open in-memory tensor structure (header only)"
 HOMEPAGE = "https://github.com/dmlc/dlpack"
 LICENSE = "Apache-2.0"

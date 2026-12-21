@@ -11,6 +11,9 @@ Host-memory (kDLCPU) inputs are unaffected.
 
 This allows building the emulator for embedded Linux SoCs without a
 CUDA toolkit (e.g. Hailo-15).
+
+Upstream-Status: Pending
+Signed-off-by: nivosco <nivosco@gmail.com>
 ---
  src/hololink/emulation/CMakeLists.txt         |  1 +
  .../emulation/cmake/targets/linux.cmake       | 22 +++++++++++++------

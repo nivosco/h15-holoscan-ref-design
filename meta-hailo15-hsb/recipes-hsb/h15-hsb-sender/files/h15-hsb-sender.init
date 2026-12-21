@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
 ### BEGIN INIT INFO
 # Provides:          h15-hsb-sender
 # Required-Start:    $remote_fs $syslog $network
@@ -12,12 +14,17 @@
 
 DAEMON=/usr/bin/h15-hsb-sender
 MAKE_CONFIG=/usr/bin/h15-hsb-make-config
+SCRIPT=/etc/init.d/h15-hsb-sender
 PIDFILE=/var/run/h15-hsb-sender.pid
 LOG_TAG=h15-hsb-sender
 # The Hailo libraries write their log files to the working directory; /var/log is in RAM,
 # which keeps their constant writes off the flash.
 LOG_DIR=/var/log/h15-hsb-sender
-RESPAWN_DELAY=2
+# The restart delay doubles after each quick exit, up to the maximum, and drops back to
+# the minimum once the sender has run for RESPAWN_RESET_AFTER seconds.
+RESPAWN_DELAY_MIN=2
+RESPAWN_DELAY_MAX=60
+RESPAWN_RESET_AFTER=60
 STOP_TIMEOUT=10
 
 HSB_SENDER_ENABLED=1
@@ -28,22 +35,65 @@ MEDIALIB_LOG_LEVEL=info
 [ -f /etc/default/h15-hsb-sender ] && . /etc/default/h15-hsb-sender
 export MEDIALIB_LOG_LEVEL
 
-. /etc/init.d/functions
-
-# HSB enumeration (BOOTP) goes to the subnet broadcast address, and an interface
-# configured without one (for example by settings swupdate carried over) has none.
+# HSB enumeration (BOOTP) goes to the subnet broadcast address. An interface configured
+# without one (BusyBox ifup sets none unless told) or with a wrong one gets the broadcast
+# address derived from its own address and prefix length.
 ensure_broadcast() {
-    address=$(ip -o -4 addr show dev "$HSB_INTERFACE" | awk '{ print $4; exit }')
+    set -- $(ip -o -4 addr show dev "$HSB_INTERFACE" 2>/dev/null |
+        awk '{ for (i = 1; i < NF; i++) { if ($i == "inet") a = $(i + 1); if ($i == "brd") b = $(i + 1) } }
+             END { print a, b }')
+    address=$1
+    current_broadcast=$2
     [ -n "$address" ] || return 0
-    ip -o -4 addr show dev "$HSB_INTERFACE" | grep -q " brd " && return 0
     prefix_length=${address#*/}
+    # /31 and /32 networks have no broadcast address.
+    [ "$prefix_length" -ge 1 ] 2>/dev/null && [ "$prefix_length" -le 30 ] || return 0
     set -- $(echo "${address%/*}" | tr . ' ')
     ip_value=$((($1 << 24) | ($2 << 16) | ($3 << 8) | $4))
     broadcast_value=$((ip_value | ((1 << (32 - prefix_length)) - 1)))
     broadcast=$(((broadcast_value >> 24) & 255)).$(((broadcast_value >> 16) & 255))
     broadcast=$broadcast.$(((broadcast_value >> 8) & 255)).$((broadcast_value & 255))
+    [ "$current_broadcast" = "$broadcast" ] && return 0
     echo "Setting $HSB_INTERFACE broadcast address to $broadcast"
     ifconfig "$HSB_INTERFACE" broadcast "$broadcast"
+}
+
+# Lists the PIDs of running sender binaries. This matches /proc/PID/exe, not the process
+# name that pidof also matches: run as /etc/init.d/h15-hsb-sender, this script has the
+# same process name as the sender.
+sender_pids() {
+    for exe in /proc/[0-9]*/exe; do
+        case "$(readlink "$exe" 2>/dev/null)" in
+            "$DAEMON" | "$DAEMON (deleted)")
+                pid=${exe#/proc/}
+                echo "${pid%/exe}"
+                ;;
+        esac
+    done
+}
+
+uptime_seconds() {
+    read -r uptime _ </proc/uptime
+    echo "${uptime%.*}"
+}
+
+# Runs the sender and restarts it whenever it exits, with a growing delay while it keeps
+# exiting soon after it starts.
+respawn_loop() {
+    cd "$LOG_DIR" || exit 1
+    delay=$RESPAWN_DELAY_MIN
+    while true; do
+        started=$(uptime_seconds)
+        { $DAEMON --interface "$HSB_INTERFACE" $HSB_SENDER_OPTS; echo "exited with status $?"; } \
+            2>&1 | logger -t $LOG_TAG
+        if [ $(($(uptime_seconds) - started)) -ge $RESPAWN_RESET_AFTER ]; then
+            delay=$RESPAWN_DELAY_MIN
+        fi
+        echo "restarting in ${delay}s" | logger -t $LOG_TAG
+        sleep $delay
+        delay=$((delay * 2))
+        [ $delay -gt $RESPAWN_DELAY_MAX ] && delay=$RESPAWN_DELAY_MAX
+    done
 }
 
 is_running() {
@@ -52,7 +102,7 @@ is_running() {
 
 wait_for_sender_exit() {
     remaining=$STOP_TIMEOUT
-    while pidof h15-hsb-sender >/dev/null; do
+    while [ -n "$(sender_pids)" ]; do
         [ $remaining -eq 0 ] && return 1
         sleep 1
         remaining=$((remaining - 1))
@@ -80,11 +130,7 @@ start() {
     fi
     mkdir -p $LOG_DIR
     start-stop-daemon --start --quiet --background --make-pidfile --pidfile $PIDFILE \
-        --startas /bin/sh -- -c "cd $LOG_DIR; while true; do \
-            { $DAEMON --interface $HSB_INTERFACE $HSB_SENDER_OPTS; echo \"exited with status \$?\"; } \
-                2>&1 | logger -t $LOG_TAG; \
-            sleep $RESPAWN_DELAY; \
-        done"
+        --startas /bin/sh -- $SCRIPT respawn
 }
 
 stop() {
@@ -94,12 +140,29 @@ stop() {
         kill "$(cat $PIDFILE)"
     fi
     rm -f $PIDFILE
-    sender_pids=$(pidof h15-hsb-sender) || return 0
-    kill -TERM $sender_pids
+    pids=$(sender_pids)
+    [ -n "$pids" ] || return 0
+    kill -TERM $pids
     if ! wait_for_sender_exit; then
         echo "h15-hsb-sender did not stop within ${STOP_TIMEOUT}s; killing it"
-        kill -KILL $(pidof h15-hsb-sender) 2>/dev/null
+        pids=$(sender_pids)
+        [ -n "$pids" ] && kill -KILL $pids
     fi
+    return 0
+}
+
+status() {
+    pids=$(sender_pids)
+    if [ -n "$pids" ]; then
+        echo "h15-hsb-sender (pid $(echo $pids)) is running..."
+        return 0
+    fi
+    if is_running; then
+        echo "h15-hsb-sender is between restarts..."
+        return 0
+    fi
+    echo "h15-hsb-sender is stopped"
+    return 3
 }
 
 case "$1" in
@@ -114,7 +177,11 @@ case "$1" in
         start
         ;;
     status)
-        status $DAEMON
+        status
+        ;;
+    respawn)
+        # Internal: the background loop that start launches.
+        respawn_loop
         ;;
     *)
         echo "Usage: $0 {start|stop|restart|status}"

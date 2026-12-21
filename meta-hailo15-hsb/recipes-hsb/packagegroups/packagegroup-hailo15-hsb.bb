@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
+
 SUMMARY = "Hailo-15 Holoscan Sensor Bridge reference design"
 LICENSE = "MIT"
 

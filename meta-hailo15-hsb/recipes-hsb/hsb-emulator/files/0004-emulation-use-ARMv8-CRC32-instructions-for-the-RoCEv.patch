@@ -8,6 +8,9 @@ On aarch64 Linux, compute the zlib-compatible iCRC with the ARMv8 CRC32
 instructions when HWCAP_CRC32 is present, falling back to zlib otherwise.
 Profiling the emulator at 720p60 on a Cortex-A53 showed zlib crc32_z at
 ~32% of the sending thread.
+
+Upstream-Status: Pending
+Signed-off-by: nivosco <nivosco@gmail.com>
 ---
  .../src/common/rocev2_transmitter.cpp         | 42 +++++++++++++++++--
  1 file changed, 39 insertions(+), 3 deletions(-)
