@@ -34,7 +34,7 @@ The design is tied to the exact hardware and software versions listed below.
 ## Hardware Used
 | Item | Validated |
 |---|---|
-| Vision processor board | Hailo-15L SBC (`hailo15l-sbc`), Hailo-15H SBC rev3.1 (`hailo15-sbc-rev3-1`) |
+| Vision processor board | Hailo-15L SBC (`hailo15l-sbc`), Hailo-15H SBC (`hailo15-sbc`) |
 | Image sensor + lens | IMX678 + Theia SL410M |
 | Host | NVIDIA Jetson AGX Thor Developer Kit |
 | Network | 1GbE link (Ethernet cable) |
@@ -72,7 +72,7 @@ Yocto kirkstone and the [kas](https://pypi.org/project/kas/) tool, as the
 git clone --branch v1.13.0 https://github.com/hailo-ai/meta-hailo-soc.git
 git clone https://github.com/nivosco/h15-holoscan-ref-design.git
 cd meta-hailo-soc
-kas checkout kas/hailo15l-sbc.yml        # Hailo-15H SBC rev3.1: kas/hailo15-sbc-rev3-1.yml
+kas checkout kas/hailo15l-sbc.yml        # Hailo-15H SBC: kas/hailo15-sbc.yml
 source poky/oe-init-build-env
 bitbake-layers add-layer ../../h15-holoscan-ref-design/meta-hailo15-hsb
 bitbake core-image-hailo-dev hailo-update-image
