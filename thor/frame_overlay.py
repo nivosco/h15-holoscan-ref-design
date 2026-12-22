@@ -117,10 +117,11 @@ def nv12_to_rgb(
     return out
 
 
-def draw_boxes(rgb: Any, boxes: list[Box]) -> None:
+def draw_boxes(xp: ModuleType, rgb: Any, boxes: list[Box]) -> None:
     """Draws box outlines into an RGB image in place.
 
     Args:
+        xp: Array module of rgb (numpy or cupy).
         rgb: (height, width, 3) uint8 array.
         boxes: Boxes in image pixels; parts outside the image are clipped.
     """
@@ -130,7 +131,8 @@ def draw_boxes(rgb: Any, boxes: list[Box]) -> None:
         y_min, y_max = max(0, box.y_min), min(height, box.y_max)
         if x_min >= x_max or y_min >= y_max:
             continue
-        color = LABEL_COLORS.get(box.label, DEFAULT_COLOR)
+        # CuPy fills a slice only from a scalar or an array of its own module.
+        color = xp.asarray(LABEL_COLORS.get(box.label, DEFAULT_COLOR), dtype=rgb.dtype)
         edge = min(BOX_THICKNESS, x_max - x_min, y_max - y_min)
         rgb[y_min : y_min + edge, x_min:x_max] = color
         rgb[y_max - edge : y_max, x_min:x_max] = color
