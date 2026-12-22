@@ -8,7 +8,7 @@ design into the Hailo-15 BSP image.
 | Layer collection | `hailo15-hsb` |
 | Yocto series | kirkstone |
 | Depends on | [meta-hailo-soc](https://github.com/hailo-ai/meta-hailo-soc) v1.13.0 (Hailo Media Library recipes) |
-| Machines | `hailo15l-sbc`, `hailo15-sbc-rev3-1` |
+| Machines | `hailo15l-sbc`, `hailo15-sbc` |
 
 ## Recipes
 
