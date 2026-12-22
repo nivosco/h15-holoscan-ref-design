@@ -76,7 +76,7 @@ def test_nv12_to_rgb_rejects_an_odd_size(random_nv12: np.ndarray) -> None:
 def test_draw_boxes_draws_the_outline_only() -> None:
     rgb = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
 
-    draw_boxes(rgb, [Box(10, 5, 40, 25, "person")])
+    draw_boxes(np, rgb, [Box(10, 5, 40, 25, "person")])
 
     color = LABEL_COLORS["person"]
     assert tuple(rgb[5, 20]) == color
@@ -89,7 +89,7 @@ def test_draw_boxes_draws_the_outline_only() -> None:
 def test_draw_boxes_clips_boxes_outside_the_image() -> None:
     rgb = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
 
-    draw_boxes(rgb, [Box(-20, -20, 500, 500, "face"), Box(100, 100, 120, 120, "x")])
+    draw_boxes(np, rgb, [Box(-20, -20, 500, 500, "face"), Box(100, 100, 120, 120, "x")])
 
     assert tuple(rgb[0, 0]) == LABEL_COLORS["face"]
     assert tuple(rgb[HEIGHT // 2, WIDTH // 2]) == (0, 0, 0)

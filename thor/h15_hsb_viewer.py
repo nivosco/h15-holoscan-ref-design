@@ -226,7 +226,7 @@ class H15FrameOp(hs.Operator):
                 shape, dtype=cp.uint8, memptr=cp.cuda.MemoryPointer(memory, 0)
             )
             nv12_to_rgb(cp, frame, state.width, state.height, out=rgb)
-            draw_boxes(rgb, boxes)
+            draw_boxes(cp, rgb, boxes)
             stream.synchronize()
 
     def _boxes_for(self, state: ViewerState, metadata: Any) -> list[Box]:
