@@ -26,8 +26,8 @@ design into the Hailo-15 BSP image.
 
 ## Usage
 
-Add the layer to a meta-hailo-soc v1.13.0 build, as the top-level
-[README](../README.md#building-from-source) shows:
+Add the layer to a meta-hailo-soc v1.13.0 build, as
+[docs/building.md](../docs/building.md#building-from-source) shows:
 
 ```bash
 bitbake-layers add-layer <path-to-repository>/meta-hailo15-hsb
