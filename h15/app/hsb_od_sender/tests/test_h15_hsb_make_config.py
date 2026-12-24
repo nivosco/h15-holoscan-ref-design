@@ -60,7 +60,15 @@ def stock_profile(tmp_path: Path) -> Path:
         )
     )
     (profile_dir / "iq_settings.json").write_text(
-        json.dumps({"automatic_algorithms": {"AdaptiveAe": auto_exposure()}})
+        json.dumps(
+            {
+                "automatic_algorithms": {
+                    "AdaptiveAe": auto_exposure(),
+                    "Afv1": {"enable": True},
+                },
+                "dewarp": {"enabled": True},
+            }
+        )
     )
     (profile_dir / "calib.json").write_text("{}")
     return profile_dir
@@ -132,15 +140,14 @@ def test_check_sensor_rejects_other_sensors(sensor: str) -> None:
         make_config.check_sensor(sensor)
 
 
-def test_build_config_sets_streams_rate_and_paths(
+def test_build_config_adds_the_tiled_detection_stream(
     tmp_path: Path, stock_profile: Path
 ) -> None:
     output_dir = tmp_path / "run"
     hsb = make_config.StreamSpec(1280, 720, 60)
-    ai = make_config.StreamSpec(1920, 1080, 60)
 
     config_path = make_config.build_config(
-        stock_profile, output_dir, "hailo15h", hsb, ai
+        stock_profile, output_dir, "hailo15h", hsb, tiled_detection=True
     )
 
     top = json.loads(config_path.read_text())
@@ -189,9 +196,70 @@ def test_limit_auto_exposure_caps_shutter_to_the_frame_period() -> None:
 def test_build_config_limits_auto_exposure(tmp_path: Path, stock_profile: Path) -> None:
     hsb = make_config.StreamSpec(1280, 720, 60)
 
-    make_config.build_config(stock_profile, tmp_path / "run", "hailo15h", hsb, hsb)
+    make_config.build_config(stock_profile, tmp_path / "run", "hailo15h", hsb)
 
     iq_settings = json.loads((tmp_path / "run/profile/iq_settings.json").read_text())
     stock = json.loads((stock_profile / "iq_settings.json").read_text())
     assert iq_settings["automatic_algorithms"]["AdaptiveAe"]["antiFlickerAfps"] is False
     assert stock["automatic_algorithms"]["AdaptiveAe"]["antiFlickerAfps"] is True
+
+
+def test_limit_auto_exposure_applies_the_shorter_exposure_cap() -> None:
+    iq_settings = {"automatic_algorithms": {"AdaptiveAe": auto_exposure()}}
+
+    make_config.limit_auto_exposure(iq_settings, 60, max_exposure_s=0.008)
+
+    auto = iq_settings["automatic_algorithms"]["AdaptiveAe"]
+    assert [entry[0] for entry in auto["priority"]] == [
+        [3.8e-05, 0.004],
+        [0.004, 0.008],
+        [0.008, 0.008],
+    ]
+
+
+def test_limit_auto_exposure_keeps_the_frame_period_cap() -> None:
+    iq_settings = {"automatic_algorithms": {"AdaptiveAe": auto_exposure()}}
+
+    make_config.limit_auto_exposure(iq_settings, 60, max_exposure_s=0.1)
+
+    auto = iq_settings["automatic_algorithms"]["AdaptiveAe"]
+    max_shutter_s = make_config.MAX_SHUTTER_FRACTION / 60
+    assert auto["priority"][-1][0] == [max_shutter_s, max_shutter_s]
+
+
+@pytest.mark.parametrize("exposure", [0.0, -0.008])
+def test_limit_auto_exposure_rejects_a_non_positive_exposure(exposure: float) -> None:
+    iq_settings = {"automatic_algorithms": {"AdaptiveAe": auto_exposure()}}
+
+    with pytest.raises(ValueError, match="positive"):
+        make_config.limit_auto_exposure(iq_settings, 60, max_exposure_s=exposure)
+
+
+def test_build_config_defaults_for_low_latency(
+    tmp_path: Path, stock_profile: Path
+) -> None:
+    output_dir = tmp_path / "run"
+    hsb = make_config.StreamSpec(1280, 720, 60)
+
+    make_config.build_config(stock_profile, output_dir, "hailo15h", hsb)
+
+    iq_settings = json.loads((output_dir / "profile/iq_settings.json").read_text())
+    streams = json.loads((output_dir / "profile/application_settings.json").read_text())
+    auto = iq_settings["automatic_algorithms"]
+    assert iq_settings["dewarp"]["enabled"] is False
+    assert auto["Afv1"]["enable"] is False
+    assert auto["AdaptiveAe"]["priority"][-1][0] == [0.008, 0.008]
+    assert [
+        r["stream_id"] for r in streams["application_input_streams"]["resolutions"]
+    ] == ["sink0"]
+
+
+def test_build_config_can_keep_dewarp(tmp_path: Path, stock_profile: Path) -> None:
+    hsb = make_config.StreamSpec(1280, 720, 60)
+
+    make_config.build_config(
+        stock_profile, tmp_path / "run", "hailo15h", hsb, dewarp=True
+    )
+
+    iq_settings = json.loads((tmp_path / "run/profile/iq_settings.json").read_text())
+    assert iq_settings["dewarp"]["enabled"] is True
