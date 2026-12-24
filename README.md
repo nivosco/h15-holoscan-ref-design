@@ -4,6 +4,7 @@
 
 ## Table of Contents
 - [Description](#description)
+- [Latency](#latency)
 - [Hardware Used](#hardware-used)
 - [Software Used](#software-used)
 - [Block Diagram](#block-diagram)
@@ -22,14 +23,36 @@ This reference design connects a Hailo-15 vision processor to an NVIDIA® Jetson
 
 The Hailo-15 runs the whole camera pipeline:
 - image capture
-- ISP, denoise, dewarp and resize
+- ISP, denoise and resize
 - object detection and tracking on the integrated Hailo AI accelerator
+
+The configuration is tuned for robotics: it gets each frame to the host as fast as possible
+(see [Latency](#latency)).
 
 It then sends **raw (unencoded) 720p (1280x720) NV12 video at 60 fps** over **1 Gigabit Ethernet**, using the HSB protocol. Detection results travel alongside the video as a metadata stream: bounding box, class, confidence and track ID for each object.
 
 On the Jetson side, a Holoscan application ([thor/](thor/README.md)) receives the video, checks every frame, and displays it with the detections overlaid. This application is the starting point for robot perception software.
 
 The design is tied to the exact hardware and software versions listed below.
+
+## Latency
+**A complete 720p frame is on the host 19 ms after the image is captured (median), 27 ms in the
+99th percentile.** The detections for that frame arrive before it, 12 ms after capture.
+
+| Stage | Median | 99th percentile |
+|---|---|---|
+| Hailo-15 processing: resize, packing and checksum, up to the first packet on the wire | 7 ms | 14 ms |
+| 1GbE transfer of the complete 720p NV12 frame (1.4 MB) | 12 ms | 14 ms |
+| **Image captured to complete frame on the host** | **19 ms** | **27 ms** |
+| Image captured to detections on the host | 12 ms | 15 ms |
+
+The ISP processes the image while the sensor reads it out, so "captured" is the ISP timestamp
+in the frame metadata: the end of the sensor readout. The frame latency was measured on a
+Hailo-15L with a packet capture on the host's network interface, over 1,200 consecutive frames
+at 60 fps with no frame lost. The detection latency was measured on a Hailo-15H. Both use the
+default configuration ([Configuration options](#configuration-options)).
+
+Most of the time is the network: a 1GbE link needs 12 ms for one uncompressed 720p frame.
 
 ## Hardware Used
 | Item | Validated |
@@ -101,12 +124,13 @@ the first installation on a new board, follow the Hailo-15 SBC documentation in 
 ### Hailo-15 sender
 `h15-hsb-sender` (`h15/app/hsb_od_sender/`) is one media library application:
 
-- The frontend produces two streams from the IMX678: `sink0`, 1280x720 NV12, sent over HSB,
-  and `sink1`, 1920x1080, the detection input.
-- `sink1` feeds Hailo's tiled detection and tracking pipeline, the same one as in the Hailo
-  analytics detection case study: YOLOv8s on Hailo-15H, YOLOv8n on Hailo-15L. The detections
-  of each frame are published as a `hailo_analytics.Frame` protobuf message on a ZMQ PUB
-  socket, port 7000.
+- The frontend produces one stream from the IMX678: `sink0`, 1280x720 NV12, sent over HSB.
+- `sink0` also feeds Hailo's detection and tracking pipeline, the one in the Hailo analytics
+  detection case study: YOLOv8s on Hailo-15H, YOLOv8n on Hailo-15L. Detection runs on every
+  second frame, on the whole frame as one tile, and the tracker fills in the frames between.
+  The detections of each frame are published as a `hailo_analytics.Frame` protobuf message on
+  a ZMQ PUB socket, port 7000. With tiled detection (below), a second stream, `sink1`
+  (1920x1080), is the detection input instead.
 - The HSB stage packs each `sink0` frame (separate Y and UV buffers) into one contiguous NV12
   frame and sends it with the HSB Emulator over COE (IEEE 1722B, the Jetson AGX Thor
   transport) or RoCEv2. The frame metadata carries the frame's ISP timestamp and its
@@ -114,6 +138,17 @@ the first installation on a new board, follow the Hailo-15 SBC documentation in 
   timestamp, so the host matches detections to frames exactly.
 - The sender is the HSB device: the host discovers it by its BOOTP broadcasts on the link,
   configures the stream, and receives frames only after that. Frames before then are dropped.
+
+### Configuration options
+The defaults favour low latency. Set the options in `/etc/default/h15-hsb-sender`
+(`HSB_MAKE_CONFIG_OPTS` and `HSB_SENDER_OPTS`).
+
+| Setting | Default | Option | Effect of the option |
+|---|---|---|---|
+| Lens distortion correction (dewarp) | off | `h15-hsb-make-config --dewarp` | Straight lines at the image edges; about 23 ms more latency |
+| Longest auto exposure time | 8 ms | `h15-hsb-make-config --max-exposure-ms MS` | Longer: less noise in dim scenes, more motion blur and latency. Never above 90% of the frame period |
+| Tiled detection | off | `h15-hsb-make-config --tiled-detection` | Adds a 1920x1080 stream that detection splits into five tiles (four overlapping quadrants and the whole frame): finds smaller, more distant objects. Detections arrive about 10 ms later and the processing load rises |
+| Detection | on | `h15-hsb-sender --no-detection` | Video only: the AI accelerator stays idle and nothing is published on ZMQ port 7000 (the port is not opened) |
 
 Two safeguards keep the stream at 60 fps and recoverable:
 

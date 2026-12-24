@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Microchip Technology Inc. and its subsidiaries.
 //
-// Hailo-15 Holoscan Sensor Bridge sender: runs Hailo's object detection and tracking pipeline and
-// sends a raw NV12 frontend stream over HSB, with the detections published as protobuf over ZMQ.
-// The pipeline wiring follows the Hailo analytics detection case study.
+// Hailo-15 Holoscan Sensor Bridge sender: sends a raw NV12 frontend stream over HSB and, unless
+// disabled, runs Hailo's object detection and tracking pipeline on a frontend stream and publishes
+// the detections as protobuf over ZMQ. The pipeline wiring follows the Hailo analytics detection
+// case study.
 
 #include "h15_hsb/system_utils.hpp"
 #include "hsb_sink_stage.hpp"
@@ -46,7 +47,8 @@ static constexpr const char *HSB_STAGE = "hsb_sink";
 static constexpr const char *DEFAULT_CONFIG = "/run/h15-hsb/medialib_config.json";
 static constexpr const char *DEFAULT_INTERFACE = "eth0";
 static constexpr const char *DEFAULT_HSB_STREAM = "sink0";
-static constexpr const char *DEFAULT_AI_STREAM = "sink1";
+// h15-hsb-make-config --tiled-detection adds this stream; when it exists, detection runs on it in tiles.
+static constexpr const char *TILED_DETECTION_STREAM = "sink1";
 static constexpr const char *DEFAULT_ZMQ_PORT = "7000";
 static constexpr const char *DEFAULT_TRANSPORT = "coe";
 // The Ethernet interrupt is served on CPU 0; the send thread gets a core of its own away from it.
@@ -54,8 +56,12 @@ static constexpr const char *DEFAULT_SEND_CPU = "3";
 // A real-time send thread starves the frontend threads that share its core and makes the camera
 // drop frames, so the send thread uses normal scheduling unless asked otherwise.
 static constexpr const char *DEFAULT_SEND_PRIORITY = "0";
-static constexpr size_t HSB_QUEUE_SIZE = 2;
+// One queued frame: when a send runs late, the next send takes the newest frame instead of an
+// older one, which keeps the latency on the host low.
+static constexpr size_t HSB_QUEUE_SIZE = 1;
 static constexpr size_t METADATA_QUEUE_SIZE = 1;
+static constexpr int FULL_FRAME_TILES = 1;
+static constexpr int GRID_TILES = 5;
 static constexpr double BITS_PER_BYTE = 8.0;
 static constexpr double MEGA = 1e6;
 static constexpr double PERCENT = 100.0;
@@ -70,16 +76,22 @@ static constexpr auto SEND_STALL_TIMEOUT = std::chrono::seconds(5);
 // Normal sends take up to about two frame periods; a send this long means the network blocked it.
 static constexpr auto BLOCKED_SEND_THRESHOLD = std::chrono::milliseconds(100);
 
+struct DetectionInput
+{
+    frontend_output_stream_t stream;
+    int tiles = FULL_FRAME_TILES;
+};
+
 struct AppOptions
 {
     std::string config_path;
     HsbTransport transport = HsbTransport::COE;
     std::string interface_name;
     std::string hsb_stream;
-    std::string ai_stream;
     std::string zmq_port;
     int timeout_seconds = 0;
     bool print_stats = false;
+    bool detection = true;
     int send_cpu = -1;
     int send_priority = 0;
 };
@@ -126,13 +138,14 @@ static std::optional<AppOptions> parse_options(int argc, char **argv)
             cxxopts::value<std::string>()->default_value(DEFAULT_TRANSPORT))
         ("i,interface", "Network interface to send from", cxxopts::value<std::string>()->default_value(DEFAULT_INTERFACE))
         ("hsb-stream", "Frontend stream sent over HSB", cxxopts::value<std::string>()->default_value(DEFAULT_HSB_STREAM))
-        ("ai-stream", "Frontend stream fed to detection", cxxopts::value<std::string>()->default_value(DEFAULT_AI_STREAM))
         ("z,zmq-port", "Detection metadata ZMQ publisher port", cxxopts::value<std::string>()->default_value(DEFAULT_ZMQ_PORT))
         ("send-cpu", "CPU the HSB send thread is pinned to (-1: not pinned)",
             cxxopts::value<int>()->default_value(DEFAULT_SEND_CPU))
         ("send-priority", "SCHED_FIFO priority of the HSB send thread (0: normal scheduling)",
             cxxopts::value<int>()->default_value(DEFAULT_SEND_PRIORITY))
         ("s,timeout", "Stop after this many seconds (0: run until interrupted)", cxxopts::value<int>()->default_value("0"))
+        ("no-detection", "Send video only: no detection or tracking, the AI accelerator stays idle and "
+            "nothing is published on the ZMQ port")
         ("p,print-stats", "Print HSB send statistics every second");
     // clang-format on
 
@@ -147,10 +160,10 @@ static std::optional<AppOptions> parse_options(int argc, char **argv)
     options.config_path = result["config"].as<std::string>();
     options.interface_name = result["interface"].as<std::string>();
     options.hsb_stream = result["hsb-stream"].as<std::string>();
-    options.ai_stream = result["ai-stream"].as<std::string>();
     options.zmq_port = result["zmq-port"].as<std::string>();
     options.timeout_seconds = result["timeout"].as<int>();
     options.print_stats = result.count("print-stats") > 0;
+    options.detection = result.count("no-detection") == 0;
     options.send_cpu = result["send-cpu"].as<int>();
     options.send_priority = result["send-priority"].as<int>();
 
@@ -176,6 +189,19 @@ static std::optional<frontend_output_stream_t> find_stream(const std::vector<fro
     return *match;
 }
 
+// Detection runs in tiles on the tiled detection stream when the configuration has one, and
+// otherwise on the whole HSB frame as one tile.
+static DetectionInput select_detection_input(const std::vector<frontend_output_stream_t> &streams,
+                                             const frontend_output_stream_t &hsb_stream)
+{
+    const auto tiled_stream = find_stream(streams, TILED_DETECTION_STREAM);
+    if (tiled_stream.has_value())
+    {
+        return DetectionInput{*tiled_stream, GRID_TILES};
+    }
+    return DetectionInput{hsb_stream, FULL_FRAME_TILES};
+}
+
 static hailo_analytics::analytics::ai_models::model_bundle_t detection_model()
 {
     namespace ai_models = hailo_analytics::analytics::ai_models;
@@ -187,10 +213,20 @@ static hailo_analytics::analytics::ai_models::model_bundle_t detection_model()
     return ai_models::YOLOV8N;
 }
 
-static tl::expected<PipelinePtr, AppStatus> create_tiling_pipeline()
+static tl::expected<PipelinePtr, AppStatus> create_tiling_pipeline(const DetectionInput &input)
 {
     auto tiling_config = hailo_analytics::analytics::tiling::base_config();
+    tiling_config.tiling_config.input_width = static_cast<int>(input.stream.width);
+    tiling_config.tiling_config.input_height = static_cast<int>(input.stream.height);
+    if (input.tiles == FULL_FRAME_TILES)
+    {
+        tiling_config.tiling_config.bbox_tiles = std::vector<HailoBBox>{HailoBBox(0.0f, 0.0f, 1.0f, 1.0f)};
+    }
     hailo_analytics::analytics::ai_models::apply_to(detection_model(), tiling_config.detection_config);
+    // One batch per frame: a larger batch makes the accelerator wait for tiles of later frames,
+    // which delays the detections and backs up the tiling queue until it drops frames.
+    tiling_config.detection_config.ai_config.batch_size = input.tiles;
+    tiling_config.detection_config.ai_config.scheduler_threshold = input.tiles;
     tiling_config.tracker_config.enabled = true;
     // The tracker cannot be created without a label map. Hailo's YOLOv8n and YOLOv8s share the
     // person / vehicle / face / license_plate classes.
@@ -208,9 +244,34 @@ static tl::expected<PipelinePtr, AppStatus> create_metadata_pipeline(const std::
     return zmq_sender::generate_analytic_metadata_zmq_sender_pipeline(METADATA_PIPELINE, config);
 }
 
+// Adds the detection and tracking stages and their metadata publisher.
+static bool add_detection(hailo_analytics::pipeline::PipelineBuilder &builder, const DetectionInput &input,
+                          const std::string &zmq_port)
+{
+    auto tiling_pipeline = create_tiling_pipeline(input);
+    if (!tiling_pipeline.has_value())
+    {
+        std::cerr << "Failed to create the detection pipeline" << std::endl;
+        return false;
+    }
+    auto metadata_pipeline = create_metadata_pipeline(zmq_port);
+    if (!metadata_pipeline.has_value())
+    {
+        std::cerr << "Failed to create the metadata sender pipeline" << std::endl;
+        return false;
+    }
+    builder.add_stage(tiling_pipeline.value())
+        .add_stage(metadata_pipeline.value(), hailo_analytics::pipeline::StageType::SINK);
+    builder.connect_frontend(VISION_PIPELINE, input.stream.id, TILING_PIPELINE);
+    builder.connect(TILING_PIPELINE, METADATA_PIPELINE);
+    return true;
+}
+
 static PipelinePtr build_pipeline(MediaLibraryInterfacePtr media_library, const AppOptions &options,
                                   const std::vector<frontend_output_stream_t> &output_streams,
-                                  const frontend_output_stream_t &hsb_stream, std::shared_ptr<HsbSinkStage> &hsb_stage)
+                                  const frontend_output_stream_t &hsb_stream,
+                                  const std::optional<DetectionInput> &detection,
+                                  std::shared_ptr<HsbSinkStage> &hsb_stage)
 {
     // Without any vision outputs no frontend stream is encoded; the HSB and AI streams are
     // connected to their stages below.
@@ -221,20 +282,6 @@ static PipelinePtr build_pipeline(MediaLibraryInterfacePtr media_library, const 
     if (!vision_pipeline.has_value())
     {
         std::cerr << "Failed to create the vision pipeline" << std::endl;
-        return nullptr;
-    }
-
-    auto tiling_pipeline = create_tiling_pipeline();
-    if (!tiling_pipeline.has_value())
-    {
-        std::cerr << "Failed to create the detection pipeline" << std::endl;
-        return nullptr;
-    }
-
-    auto metadata_pipeline = create_metadata_pipeline(options.zmq_port);
-    if (!metadata_pipeline.has_value())
-    {
-        std::cerr << "Failed to create the metadata sender pipeline" << std::endl;
         return nullptr;
     }
 
@@ -257,12 +304,12 @@ static PipelinePtr build_pipeline(MediaLibraryInterfacePtr media_library, const 
 
     hailo_analytics::pipeline::PipelineBuilder builder;
     builder.add_stage(vision_pipeline.value(), hailo_analytics::pipeline::StageType::SOURCE)
-        .add_stage(tiling_pipeline.value())
-        .add_stage(metadata_pipeline.value(), hailo_analytics::pipeline::StageType::SINK)
         .add_stage(hsb_stage, hailo_analytics::pipeline::StageType::SINK);
-    builder.connect_frontend(VISION_PIPELINE, options.ai_stream, TILING_PIPELINE);
-    builder.connect(TILING_PIPELINE, METADATA_PIPELINE);
     builder.connect_frontend(VISION_PIPELINE, options.hsb_stream, HSB_STAGE);
+    if (detection.has_value() && !add_detection(builder, *detection, options.zmq_port))
+    {
+        return nullptr;
+    }
     return builder.build(APP_NAME, true);
 }
 
@@ -414,10 +461,10 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     auto hsb_stream = find_stream(output_streams.value(), options->hsb_stream);
-    if (!hsb_stream.has_value() || !find_stream(output_streams.value(), options->ai_stream).has_value())
+    if (!hsb_stream.has_value())
     {
-        std::cerr << "Frontend streams '" << options->hsb_stream << "' and '" << options->ai_stream
-                  << "' must both exist in " << options->config_path << std::endl;
+        std::cerr << "Frontend stream '" << options->hsb_stream << "' does not exist in " << options->config_path
+                  << std::endl;
         return EXIT_FAILURE;
     }
     if (!is_valid_hsb_stream(*hsb_stream))
@@ -428,16 +475,32 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
+    std::optional<DetectionInput> detection;
+    if (options->detection)
+    {
+        detection = select_detection_input(output_streams.value(), *hsb_stream);
+    }
     std::shared_ptr<HsbSinkStage> hsb_stage;
-    PipelinePtr pipeline = build_pipeline(media_library, *options, output_streams.value(), *hsb_stream, hsb_stage);
+    PipelinePtr pipeline =
+        build_pipeline(media_library, *options, output_streams.value(), *hsb_stream, detection, hsb_stage);
     if (!pipeline)
     {
         return EXIT_FAILURE;
     }
 
-    std::printf("%s: %ux%u NV12 @ %u fps over %s from %s, detections on ZMQ port %s\n", APP_NAME, hsb_stream->width,
-                hsb_stream->height, hsb_stream->target_fps, options->transport == HsbTransport::COE ? "COE" : "RoCEv2",
-                options->interface_name.c_str(), options->zmq_port.c_str());
+    std::printf("%s: %ux%u NV12 @ %u fps over %s from %s\n", APP_NAME, hsb_stream->width, hsb_stream->height,
+                hsb_stream->target_fps, options->transport == HsbTransport::COE ? "COE" : "RoCEv2",
+                options->interface_name.c_str());
+    if (detection.has_value())
+    {
+        std::printf("%s: detection on %s (%ux%u) in %d tile(s), results on ZMQ port %s\n", APP_NAME,
+                    detection->stream.id.c_str(), detection->stream.width, detection->stream.height, detection->tiles,
+                    options->zmq_port.c_str());
+    }
+    else
+    {
+        std::printf("%s: detection off\n", APP_NAME);
+    }
     SensorFrameRateGuard frame_rate_guard(hsb_stream->target_fps);
     if (pipeline->start() != AppStatus::SUCCESS)
     {
