@@ -78,15 +78,26 @@ class HsbSinkStage : public hailo_analytics::pipeline::ThreadedStage
 
   private:
     void apply_thread_policy();
-    bool pack_frame(const HailoMediaLibraryBufferPtr &buffer);
-    bool send_frame(uint64_t isp_timestamp_ns, uint64_t &bytes_sent);
+    // How far the frame being sent has been copied, checksummed and sent.
+    struct FrameProgress
+    {
+        size_t copied = 0;
+        size_t crc_done = 0;
+        size_t sent = 0;
+        uint32_t crc = 0;
+    };
+
+    bool planes_fit(const HailoMediaLibraryBufferPtr &buffer) const;
+    bool pack_and_send(const HailoMediaLibraryBufferPtr &buffer, uint64_t &bytes_sent);
+    void copy_rows(const uint8_t *source, uint32_t stride, uint32_t rows, FrameProgress &progress);
+    bool send_copied(FrameProgress &progress);
     void count_skipped_frames(uint64_t isp_timestamp_ns);
 
     HsbSinkConfig m_config;
     hololink::emulation::HSBEmulator m_hsb;
     std::unique_ptr<hololink::emulation::DataPlane> m_data_plane;
-    // Y and UV live in separate DMA buffers; the emulator ends a packet and advances the frame
-    // number on every send, so each frame is packed here and sent with a single call.
+    // Y and UV live in separate DMA buffers and are packed here into one NV12 frame, which is
+    // sent piece by piece while it is packed.
     std::vector<uint8_t> m_frame;
     std::chrono::nanoseconds m_frame_interval;
     std::optional<uint64_t> m_last_isp_timestamp_ns;

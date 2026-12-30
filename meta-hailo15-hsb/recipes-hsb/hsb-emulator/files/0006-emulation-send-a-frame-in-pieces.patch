@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nivosco <nivosco@gmail.com>
+Date: Thu, 24 Dec 2026 16:10:31 +0200
+Subject: [PATCH 6/6] emulation: send a frame in pieces
+
+A send() without frame metadata advanced the frame number and sent a short
+packet for any bytes left under a full payload, so a frame could only be sent
+in a single call. Advance the frame number only on the call that ends the
+frame, and let a call without frame metadata send only full packets and
+return the bytes it consumed; the caller passes the rest with its next piece.
+A sender can then put a frame on the wire while it is still preparing it.
+If the host goes away while a frame is open, drop that frame so the next one
+starts from the beginning. For both RoCEv2 and COE.
+
+Upstream-Status: Pending
+Signed-off-by: nivosco <nivosco@gmail.com>
+---
+ src/hololink/emulation/data_plane.hpp         |  8 +++++--
+ .../emulation/src/common/coe_transmitter.cpp  | 23 ++++++++++++++++++-
+ .../src/common/rocev2_transmitter.cpp         | 14 ++++++++++-
+ 3 files changed, 41 insertions(+), 4 deletions(-)
+
+diff --git a/src/hololink/emulation/data_plane.hpp b/src/hololink/emulation/data_plane.hpp
+index bb8879f..dc5536b 100644
+--- a/src/hololink/emulation/data_plane.hpp
++++ b/src/hololink/emulation/data_plane.hpp
+@@ -221,7 +221,9 @@ public:
+     /**
+      * @brief Send a tensor over the DataPlane.
+      * @param tensor The tensor object reference to send. Supported device types are kDLCPU, kDLCUDA, kDLCUDAHost (host pinned), and kDLCUDAManaged (Unified Memory).
+-     * @param frame_metadata The frame metadata to send. Acts as a buffer flush. If nullptr, the data is by default buffered until the next send command that fills an MTU or a non-nullptr frame_metadata is provided.
++     * @param frame_metadata The frame metadata to send; it ends the frame. If nullptr, the call sends part of a frame:
++     * only full packets are sent, and the return value says how many bytes were consumed. Pass the rest again,
++     * followed by the frame's next bytes, in the next call; the call with frame metadata sends the frame's last bytes.
+      * A caller-provided FrameMetadata supplies flags, crc and the frame timestamp in host byte order;
+      * psn, frame_number, bytes_written and the metadata timestamp are always filled by the emulator.
+      * @return The number of bytes sent or < 0 if error occurred.
+@@ -234,7 +236,9 @@ public:
+      * @brief Send a buffer over the DataPlane.
+      * @param buffer The buffer to send.
+      * @param buffer_size The size of the buffer.
+-     * @param frame_metadata The frame metadata to send. Acts as a buffer flush. If nullptr, the data is by default buffered until the next send command that fills an MTU or a non-nullptr frame_metadata is provided.
++     * @param frame_metadata The frame metadata to send; it ends the frame. If nullptr, the call sends part of a frame:
++     * only full packets are sent, and the return value says how many bytes were consumed. Pass the rest again,
++     * followed by the frame's next bytes, in the next call; the call with frame metadata sends the frame's last bytes.
+      * A caller-provided FrameMetadata supplies flags, crc and the frame timestamp in host byte order;
+      * psn, frame_number, bytes_written and the metadata timestamp are always filled by the emulator.
+      * @return The number of bytes sent or < 0 if error occurred.
+diff --git a/src/hololink/emulation/src/common/coe_transmitter.cpp b/src/hololink/emulation/src/common/coe_transmitter.cpp
+index 9d6bff5..426c7d0 100644
+--- a/src/hololink/emulation/src/common/coe_transmitter.cpp
++++ b/src/hololink/emulation/src/common/coe_transmitter.cpp
+@@ -257,6 +257,18 @@ void update_frame_metadata_end(COECtxt* coe_ctxt, uint16_t packet_bytes)
+     frame_metadata->psn = htonl(coe_ctxt->psn);
+ }
+ 
++// A frame sent in pieces stays open between calls. If the host goes away mid-frame, drop it, so
++// the next frame starts at address 0 instead of continuing this one.
++static void drop_partial_frame(COECtxt* coe_ctxt)
++{
++    if (!COECtxt_is_in_use(coe_ctxt)) {
++        return;
++    }
++    coe_ctxt->address = 0;
++    coe_ctxt->line_offset = 0;
++    COECtxt_mark_available(coe_ctxt);
++}
++
+ int64_t COETransmitter::send(DataPlaneCtxt* ctxt, const uint8_t* buffer, size_t buffer_size, FrameMetadata* frame_metadata)
+ {
+     // COECtxt's first member chain (LinuxDataPlaneCtxt/STM32DataPlaneCtxt -> DataPlaneCtxt)
+@@ -267,6 +279,7 @@ int64_t COETransmitter::send(DataPlaneCtxt* ctxt, const uint8_t* buffer, size_t
+ 
+     // if no destination assigned, short circuit and return 0
+     if (!coe_ctxt->enable_1722b) {
++        drop_partial_frame(coe_ctxt);
+         goto cleanup;
+     }
+ 
+@@ -276,6 +289,7 @@ int64_t COETransmitter::send(DataPlaneCtxt* ctxt, const uint8_t* buffer, size_t
+     // word that carries enable_1722b, so this is belt and braces -- but see the matching
+     // check in RoCEv2Transmitter::send(), where the two do come from different instants.
+     if (!coe_ctxt->payload_size) {
++        drop_partial_frame(coe_ctxt);
+         goto cleanup;
+     }
+ 
+@@ -297,6 +311,13 @@ int64_t COETransmitter::send(DataPlaneCtxt* ctxt, const uint8_t* buffer, size_t
+ 
+     while (buffer_size || frame_metadata) {
+ 
++        // A call without frame metadata is part of a frame sent in pieces: send only full
++        // packets and return what was consumed, so every data packet but the frame's last is
++        // full. The caller passes the remainder again with its next piece.
++        if (!is_frame_end && (buffer_size < coe_ctxt->payload_size)) {
++            break;
++        }
++
+         int32_t sent_bytes = send_packet(coe_ctxt, buffer, buffer_size, &frame_metadata);
+         if (sent_bytes < 0) {
+             n_bytes_sent = -1;
+@@ -336,9 +357,9 @@ int64_t COETransmitter::send(DataPlaneCtxt* ctxt, const uint8_t* buffer, size_t
+         }
+     }
+ 
+-    coe_ctxt->frame_number++;
+     // if we made it this far and sent the immediate packet, release the metadata by marking as not in use
+     if (is_frame_end) {
++        coe_ctxt->frame_number++;
+         COECtxt_mark_available(coe_ctxt);
+     }
+ cleanup:
+diff --git a/src/hololink/emulation/src/common/rocev2_transmitter.cpp b/src/hololink/emulation/src/common/rocev2_transmitter.cpp
+index 39de7d7..004d08c 100644
+--- a/src/hololink/emulation/src/common/rocev2_transmitter.cpp
++++ b/src/hololink/emulation/src/common/rocev2_transmitter.cpp
+@@ -296,9 +296,13 @@ int64_t RoCEv2Transmitter::send(DataPlaneCtxt* ctxt, const uint8_t* buffer, size
+     RoCEv2Ctxt* rocev2_ctxt = reinterpret_cast<RoCEv2Ctxt*>(ctxt);
+     struct DPSensorRegisters* dp_sensor_reg = rocev2_ctxt->base.base.dp_sensor_registers;
+     int64_t n_bytes_sent = 0;
++    const bool is_frame_end = (frame_metadata != nullptr);
+ 
+     // if no destination assigned, short circuit and return 0
+     if (!dp_sensor_reg->vp_data[DP_HOST_IP / REGISTER_SIZE] || !dp_sensor_reg->vp_data[DP_HOST_UDP_PORT / REGISTER_SIZE]) {
++        // A frame sent in pieces stays open between calls; drop it if the host goes away, so
++        // the next frame starts from the frame's base address again.
++        RoCEv2Ctxt_mark_available(rocev2_ctxt);
+         goto cleanup;
+     }
+ 
+@@ -311,6 +315,7 @@ int64_t RoCEv2Transmitter::send(DataPlaneCtxt* ctxt, const uint8_t* buffer, size
+     // below with a zero would spin forever, never emitting a frame.  Skip this frame
+     // instead; the next update_metadata() picks up the configured size.
+     if (!rocev2_ctxt->payload_size) {
++        RoCEv2Ctxt_mark_available(rocev2_ctxt);
+         goto cleanup;
+     }
+ 
+@@ -332,6 +337,13 @@ int64_t RoCEv2Transmitter::send(DataPlaneCtxt* ctxt, const uint8_t* buffer, size
+ 
+     while (buffer_size || frame_metadata) {
+ 
++        // A call without frame metadata is part of a frame sent in pieces: send only full
++        // packets and return what was consumed, so every data packet but the frame's last is
++        // full. The caller passes the remainder again with its next piece.
++        if (!is_frame_end && (buffer_size < rocev2_ctxt->payload_size)) {
++            break;
++        }
++
+         int32_t sent_bytes = send_packet(rocev2_ctxt, buffer, buffer_size, &frame_metadata);
+         if (sent_bytes < 0) {
+             n_bytes_sent = -1;
+@@ -377,9 +389,9 @@ int64_t RoCEv2Transmitter::send(DataPlaneCtxt* ctxt, const uint8_t* buffer, size
+         }
+     }
+ 
+-    rocev2_ctxt->frame_number++;
+     // if we made it this far and sent the immediate packet, release the metadata by marking as not in use
+     if (is_write_immediate(rocev2_ctxt)) {
++        rocev2_ctxt->frame_number++;
+         RoCEv2Ctxt_mark_available(rocev2_ctxt);
+     }
+ cleanup:
+-- 
+2.53.0
+

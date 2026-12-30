@@ -12,6 +12,7 @@ SRC_URI = "git://github.com/nvidia-holoscan/holoscan-sensor-bridge.git;protocol=
            file://0003-emulation-install-all-headers-needed-by-out-of-tree-.patch;patchdir=${WORKDIR}/git \
            file://0004-emulation-use-ARMv8-CRC32-instructions-for-the-RoCEv.patch;patchdir=${WORKDIR}/git \
            file://0005-emulation-let-callers-set-flags-crc-and-the-frame-ti.patch;patchdir=${WORKDIR}/git \
+           file://0006-emulation-send-a-frame-in-pieces.patch;patchdir=${WORKDIR}/git \
           "
 # tag 3.0.0
 SRCREV = "305f21d362433a437ebf8b4c5423d001e4c99921"
