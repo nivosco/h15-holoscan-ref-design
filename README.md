@@ -7,7 +7,7 @@
 Hailo-15 handles the ISP, detection and tracking, so Thor receives ready-to-use frames and tracked objects.
 
 - Uncompressed 720p at 60 fps, with no codec delay or artifacts
-- Complete frame on the host 19 ms after sensor readout (median)
+- Complete frame on the host 17 ms after sensor readout (median)
 - 30 Hz detection, 60 Hz tracked output
 - Tracked objects matched to each frame by timestamp
 - Works with the standard NVIDIA Holoscan™ Sensor Bridge receiver
@@ -53,18 +53,20 @@ The configuration is tuned for low latency. The design is tied to the exact hard
 software versions listed below.
 
 ## Latency
-**A complete 720p frame is on the host 19 ms after the end of the sensor readout (median), 27 ms
+**A complete 720p frame is on the host 17 ms after the end of the sensor readout (median), 27 ms
 in the 99th percentile.** The detection message for that frame arrives before it, 12 ms after
 the readout.
 
 | Stage | Median | 99th percentile |
 |---|---|---|
-| Hailo-15 processing: resize, packing and checksum, up to the first packet on the wire | 7 ms | 14 ms |
+| Hailo-15 processing: ISP handoff and resize, up to the first packet on the wire | 5 ms | 14 ms |
 | 1GbE transfer of the complete 720p NV12 frame (1.4 MB) | 12 ms | 14 ms |
-| **End of sensor readout to complete frame on the host** | **19 ms** | **27 ms** |
+| **End of sensor readout to complete frame on the host** | **17 ms** | **27 ms** |
 | End of sensor readout to detection message on the host | 12 ms | 15 ms |
 
 Most of the time is the network: a 1GbE link needs 12 ms for one uncompressed 720p frame.
+The sender packs and checksums the frame while it sends it, so the first packet leaves as soon
+as the resize is done.
 
 ### What is measured
 The start point is the ISP timestamp in the frame metadata. The ISP processes the image while
@@ -87,7 +89,7 @@ switched the LED at random times and recorded each switch on the clock that the 
 use. The result covers 215 switches. A switch counts as visible in the first frame that shows at
 least half of the brightness change. The receiver was a laptop using the RoCEv2 development
 transport, not a Jetson with COE. From the ISP timestamp to the complete frame it took 19 ms
-(median), the same as in the table above.
+(median) in this test.
 
 The test also confirms what the ISP timestamp marks. The LED was 63% of the way down the image,
 and its exposure ended 6.1 ms before the timestamp. Reading out the rows below it takes 6.0 ms.
@@ -109,13 +111,13 @@ clocks are not synchronized, so the offset between them was measured:
    queueing delay.
 3. **Frame latency** = arrival of the last packet - clock offset - ISP timestamp.
 
-This method has two known errors, and both are small compared to 19 ms:
+This method has two known errors, and both are small compared to 17 ms:
 
 - The travel time of the fastest packet is counted as zero, which makes the result slightly too
   low. One full-size packet takes 12 µs on a 1GbE link, plus the time in the network drivers.
 - The two clocks drifted apart by 0.4 ms during the 20-second capture, which makes the result
-  slightly too high. Correcting for the drift changes the median from 19.4 ms to 19.2 ms and the
-  99th percentile from 27.4 ms to 27.0 ms.
+  slightly too high. Correcting for the drift lowers the median by about 0.2 ms and the 99th
+  percentile by about 0.4 ms.
 
 For the detection and light-to-host latency, the host asked the board for its `CLOCK_MONOTONIC` time over UDP and
 used the exchange with the shortest round trip, as NTP does. The error is at most half of that
@@ -133,7 +135,7 @@ round trip.
 - **Rolling shutter.** Suits detection, tracking, obstacle awareness, teleoperation and
   slow-moving inspection. For fast rotation, high vibration, precise measurement of fast objects,
   or visual odometry that does not model rolling shutter, use a global shutter sensor.
-- **Not calibrated for robotics.** Dewarp is off to save about 23 ms, so the image is distorted,
+- **Not calibrated for robotics.** Dewarp is off to save about 12 ms, so the image is distorted,
   and the camera has not been calibrated in this mode. Nominal intrinsics and distortion
   coefficients are available as a starting point. Calibrate your own unit before you measure with
   the camera.
@@ -198,7 +200,7 @@ To build the image yourself with Yocto, see [docs/building.md](docs/building.md)
   a ZMQ PUB socket, port 7000. With tiled detection (below), a second stream, `sink1`
   (1920x1080), is the detection input instead.
 - The HSB stage packs each `sink0` frame (separate Y and UV buffers) into one contiguous NV12
-  frame and sends it with the HSB Emulator over COE (IEEE 1722B, the Jetson AGX Thor
+  frame and sends it, piece by piece while packing, with the HSB Emulator over COE (IEEE 1722B, the Jetson AGX Thor
   transport) or RoCEv2. The frame metadata carries the frame's ISP timestamp and its
   CRC-32/JAMCRC, as an HSB FPGA sends them. The detection message carries the same ISP
   timestamp, so the host matches detections to frames exactly.
@@ -211,7 +213,7 @@ The defaults favour low latency. Set the options in `/etc/default/h15-hsb-sender
 
 | Setting | Default | Option | Effect of the option |
 |---|---|---|---|
-| Lens distortion correction (dewarp) | off | `h15-hsb-make-config --dewarp` | Straight lines at the image edges; about 23 ms more latency |
+| Lens distortion correction (dewarp) | off | `h15-hsb-make-config --dewarp` | Straight lines at the image edges; about 12 ms more latency |
 | Longest auto exposure time | 8 ms | `h15-hsb-make-config --max-exposure-ms MS` | Longer: less noise in dim scenes, more motion blur and latency. Never above 90% of the frame period |
 | Tiled detection | off | `h15-hsb-make-config --tiled-detection` | Adds a 1920x1080 stream that detection splits into five tiles (four overlapping quadrants and the whole frame): finds smaller, more distant objects. Detections arrive about 10 ms later and the processing load rises |
 | Detection | on | `h15-hsb-sender --no-detection` | Video only: the AI accelerator stays idle and nothing is published on ZMQ port 7000 (the port is not opened) |

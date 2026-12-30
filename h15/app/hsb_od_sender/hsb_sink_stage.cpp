@@ -34,6 +34,9 @@ static constexpr double SKIP_THRESHOLD_INTERVALS = 1.5;
 // After a failed send (for example with the cable unplugged), frames are dropped without sending
 // for this long, so an outage does not log an error for every frame.
 static constexpr auto SEND_RETRY_INTERVAL = std::chrono::seconds(1);
+// Bytes copied between sends: small enough that the first packet leaves almost at once, large
+// enough that the per-call overhead stays negligible.
+static constexpr size_t SEND_CHUNK_BYTES = 64 * 1024;
 
 HsbSinkStage::HsbSinkStage(std::string name, HsbSinkConfig config, size_t queue_size)
     : ThreadedStage(std::move(name), queue_size, LEAKY_QUEUE, TRACE_PROCESSING), m_config(std::move(config)),
@@ -134,8 +137,7 @@ void HsbSinkStage::count_skipped_frames(uint64_t isp_timestamp_ns)
     m_last_isp_timestamp_ns = isp_timestamp_ns;
 }
 
-// Returns false, without packing, if a plane is smaller than the configured stream needs.
-bool HsbSinkStage::pack_frame(const HailoMediaLibraryBufferPtr &buffer)
+bool HsbSinkStage::planes_fit(const HailoMediaLibraryBufferPtr &buffer) const
 {
     const uint32_t width = m_config.width;
     const uint32_t plane_rows[NV12_PLANE_COUNT] = {m_config.height, m_config.height / UV_ROWS_DIVISOR};
@@ -148,41 +150,81 @@ bool HsbSinkStage::pack_frame(const HailoMediaLibraryBufferPtr &buffer)
             return false;
         }
     }
+    return true;
+}
 
-    uint8_t *destination = m_frame.data();
+// Sends the copied bytes not sent yet, in full packets; the rest goes with the next piece.
+bool HsbSinkStage::send_copied(FrameProgress &progress)
+{
+    progress.crc = h15_hsb::frame_crc32(progress.crc, m_frame.data() + progress.crc_done,
+                                        progress.copied - progress.crc_done);
+    progress.crc_done = progress.copied;
+    const int64_t sent = m_data_plane->send(m_frame.data() + progress.sent, progress.copied - progress.sent, nullptr);
+    if (sent < 0)
+    {
+        return false;
+    }
+    progress.sent += static_cast<size_t>(sent);
+    return true;
+}
+
+// Copies the Y and UV planes into one NV12 frame and sends it while copying: every
+// SEND_CHUNK_BYTES the copied part goes on the wire, so the link is busy while the rest is
+// copied and checksummed. The CRC travels in the frame metadata after the last byte.
+bool HsbSinkStage::pack_and_send(const HailoMediaLibraryBufferPtr &buffer, uint64_t &bytes_sent)
+{
+    const uint32_t width = m_config.width;
+    const uint32_t plane_rows[NV12_PLANE_COUNT] = {m_config.height, m_config.height / UV_ROWS_DIVISOR};
+    const uint32_t rows_per_chunk = std::max<uint32_t>(1, static_cast<uint32_t>(SEND_CHUNK_BYTES / width));
+    FrameProgress progress;
+
+    m_send_started_ticks = std::chrono::steady_clock::now().time_since_epoch().count();
     for (uint32_t plane : {Y_PLANE, UV_PLANE})
     {
         const auto *source = static_cast<const uint8_t *>(buffer->get_plane_ptr(plane));
         const uint32_t stride = buffer->get_plane_stride(plane);
-        const size_t plane_size = static_cast<size_t>(width) * plane_rows[plane];
-        if (stride == width)
+        for (uint32_t first_row = 0; first_row < plane_rows[plane]; first_row += rows_per_chunk)
         {
-            std::memcpy(destination, source, plane_size);
-            destination += plane_size;
-            continue;
-        }
-        for (uint32_t row = 0; row < plane_rows[plane]; row++)
-        {
-            std::memcpy(destination, source + static_cast<size_t>(row) * stride, width);
-            destination += width;
+            const uint32_t rows = std::min(rows_per_chunk, plane_rows[plane] - first_row);
+            copy_rows(source + static_cast<size_t>(first_row) * stride, stride, rows, progress);
+            if (!send_copied(progress))
+            {
+                m_send_started_ticks = 0;
+                return false;
+            }
         }
     }
-    return true;
-}
 
-bool HsbSinkStage::send_frame(uint64_t isp_timestamp_ns, uint64_t &bytes_sent)
-{
-    const uint32_t crc = h15_hsb::frame_crc32(0, m_frame.data(), m_frame.size());
-    auto metadata = h15_hsb::make_frame_metadata(crc, isp_timestamp_ns);
-    m_send_started_ticks = std::chrono::steady_clock::now().time_since_epoch().count();
-    const int64_t sent = m_data_plane->send(m_frame.data(), m_frame.size(), &metadata);
+    progress.crc = h15_hsb::frame_crc32(progress.crc, m_frame.data() + progress.crc_done,
+                                        progress.copied - progress.crc_done);
+    auto metadata = h15_hsb::make_frame_metadata(progress.crc, buffer->isp_timestamp_ns);
+    const int64_t sent = m_data_plane->send(m_frame.data() + progress.sent, progress.copied - progress.sent, &metadata);
     m_send_started_ticks = 0;
     if (sent < 0)
     {
         return false;
     }
-    bytes_sent = static_cast<uint64_t>(sent);
+    bytes_sent = progress.sent + static_cast<uint64_t>(sent);
     return true;
+}
+
+void HsbSinkStage::copy_rows(const uint8_t *source, uint32_t stride, uint32_t rows, FrameProgress &progress)
+{
+    const uint32_t width = m_config.width;
+    uint8_t *destination = m_frame.data() + progress.copied;
+    if (stride == width)
+    {
+        std::memcpy(destination, source, static_cast<size_t>(width) * rows);
+    }
+    else
+    {
+        for (uint32_t row = 0; row < rows; row++)
+        {
+            std::memcpy(destination + static_cast<size_t>(row) * width, source + static_cast<size_t>(row) * stride,
+                        width);
+        }
+    }
+    progress.copied += static_cast<size_t>(width) * rows;
 }
 
 AppStatus HsbSinkStage::process(hailo_analytics::pipeline::BufferPtr data)
@@ -207,6 +249,12 @@ AppStatus HsbSinkStage::process(hailo_analytics::pipeline::BufferPtr data)
         return AppStatus::SUCCESS;
     }
 
+    if (!planes_fit(buffer))
+    {
+        std::lock_guard<std::mutex> lock(m_stats_mutex);
+        m_stats.bad_buffers++;
+        return AppStatus::INVALID_ARGUMENT;
+    }
     if (buffer->sync_start() != media_library_return::MEDIA_LIBRARY_SUCCESS)
     {
         std::lock_guard<std::mutex> lock(m_stats_mutex);
@@ -214,16 +262,9 @@ AppStatus HsbSinkStage::process(hailo_analytics::pipeline::BufferPtr data)
         return AppStatus::DMA_ERROR;
     }
     const auto send_start = std::chrono::steady_clock::now();
-    const bool packed = pack_frame(buffer);
-    buffer->sync_end();
-    if (!packed)
-    {
-        std::lock_guard<std::mutex> lock(m_stats_mutex);
-        m_stats.bad_buffers++;
-        return AppStatus::INVALID_ARGUMENT;
-    }
     uint64_t bytes_sent = 0;
-    const bool sent_ok = send_frame(buffer->isp_timestamp_ns, bytes_sent);
+    const bool sent_ok = pack_and_send(buffer, bytes_sent);
+    buffer->sync_end();
     const auto send_time = std::chrono::steady_clock::now() - send_start;
 
     std::lock_guard<std::mutex> lock(m_stats_mutex);
